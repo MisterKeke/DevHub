@@ -644,10 +644,10 @@ GitHubPullRequestsPanel::GitHubPullRequestsPanel(application::github::GitHubServ
             loadCurrentTab();
         });
     connect(&m_service, &application::github::GitHubService::pullRequestSectionLoaded, this,
-        [this](int number, Section section, SectionData data) {
+        [this](int number, Section section, SectionData sectionData) {
             if (number != m_selectedNumber) return;
-            renderSection(section, data);
-            updateSelectedStatus(section, data);
+            renderSection(section, sectionData);
+            updateSelectedStatus(section, sectionData);
         });
     connect(&m_service, &application::github::GitHubService::pullRequestRunJobsLoaded, this,
         [this](qint64 runId, const QVector<application::github::GitHubWorkflowJob>& jobs, const QString& error) {
@@ -992,12 +992,12 @@ void GitHubPullRequestsPanel::renderOverview(const application::github::GitHubPu
     }
 }
 
-void GitHubPullRequestsPanel::renderSection(Section section, const SectionData& data)
+void GitHubPullRequestsPanel::renderSection(Section section, const SectionData& sectionData)
 {
-    const QString error = data.partialErrors.join(QLatin1Char('\n'));
+    const QString error = sectionData.partialErrors.join(QLatin1Char('\n'));
     switch (section) {
     case Section::Files:
-        for (const auto& file : data.files) {
+        for (const auto& file : sectionData.files) {
             auto* item = new QListWidgetItem(tr("%1  ·  %2  +%3/−%4")
                 .arg(file.status, file.path).arg(file.additions).arg(file.deletions), m_files);
             item->setData(Qt::UserRole, file.patchUnavailable ? QString{} : file.patch);
@@ -1006,13 +1006,13 @@ void GitHubPullRequestsPanel::renderSection(Section section, const SectionData& 
             : m_files->count() == 0 ? tr("No changed-file details were returned.") : QString{});
         break;
     case Section::Reviews:
-        for (const auto& review : data.reviews) {
+        for (const auto& review : sectionData.reviews) {
             auto* item = new QListWidgetItem(tr("%1 — %2 — %3")
                 .arg(review.reviewer.isEmpty() ? tr("Unknown reviewer") : review.reviewer,
                      review.state, dateText(review.submittedAtUtc)), m_reviews);
             item->setData(Qt::UserRole, review.body);
         }
-        for (const auto& comment : data.comments) {
+        for (const auto& comment : sectionData.comments) {
             auto* item = new QListWidgetItem(tr("Comment — %1 — %2")
                 .arg(comment.author.isEmpty() ? tr("Unknown author") : comment.author,
                      dateText(comment.createdAtUtc)), m_reviews);
@@ -1022,7 +1022,7 @@ void GitHubPullRequestsPanel::renderSection(Section section, const SectionData& 
             : m_reviews->count() == 0 ? tr("No review or discussion information was returned.") : QString{});
         break;
     case Section::Checks:
-        for (const auto& check : data.checks) {
+        for (const auto& check : sectionData.checks) {
             const QString text = application::github::checkRunStatusText(check.status, check.conclusion);
             auto* item = new QListWidgetItem(tr("Check: %1 — %2 (%3)")
                 .arg(check.name, check.status, check.conclusion.isEmpty() ? tr("no conclusion") : check.conclusion), m_checks);
@@ -1031,7 +1031,7 @@ void GitHubPullRequestsPanel::renderSection(Section section, const SectionData& 
                      dateText(check.startedAtUtc), dateText(check.completedAtUtc), elapsedText(check.startedAtUtc, check.completedAtUtc)));
             item->setToolTip(text);
         }
-        for (const auto& run : data.workflowRuns) {
+        for (const auto& run : sectionData.workflowRuns) {
             auto* item = new QListWidgetItem(tr("Actions: %1 — %2 (%3)")
                 .arg(run.name, run.status, run.conclusion.isEmpty() ? tr("no conclusion") : run.conclusion), m_checks);
             item->setData(Qt::UserRole, tr("Workflow: %1\nState: %2\nConclusion: %3\nCommit: %4\nStarted: %5\nUpdated: %6\nDuration: %7\nRun ID: %8")
@@ -1057,11 +1057,11 @@ void GitHubPullRequestsPanel::updateCheckSelection()
     m_checkDetails->setPlainText(item ? item->data(Qt::UserRole).toString() : QString{});
 }
 
-void GitHubPullRequestsPanel::updateSelectedStatus(Section section, const SectionData& data)
+void GitHubPullRequestsPanel::updateSelectedStatus(Section section, const SectionData& sectionData)
 {
-    if (section == Section::Reviews && data.reviewsAvailable) {
+    if (section == Section::Reviews && sectionData.reviewsAvailable) {
         m_reviewStatus = tr("Review pending");
-        for (const auto& review : data.reviews) {
+        for (const auto& review : sectionData.reviews) {
             if (review.state == QStringLiteral("CHANGES_REQUESTED")) {
                 m_reviewStatus = tr("Changes requested");
                 break;
@@ -1078,11 +1078,11 @@ void GitHubPullRequestsPanel::updateSelectedStatus(Section section, const Sectio
                 || text == QObject::tr("Pending");
             success = success || text == QObject::tr("Success");
         };
-        for (const auto& check : data.checks) accumulate(check.status, check.conclusion);
-        for (const auto& run : data.workflowRuns) accumulate(run.status, run.conclusion);
+        for (const auto& check : sectionData.checks) accumulate(check.status, check.conclusion);
+        for (const auto& run : sectionData.workflowRuns) accumulate(run.status, run.conclusion);
         if (failed) m_checkStatus = tr("Failure");
         else if (inProgress) m_checkStatus = tr("In progress");
-        else if (success && data.partialErrors.isEmpty()) m_checkStatus = tr("Success");
+        else if (success && sectionData.partialErrors.isEmpty()) m_checkStatus = tr("Success");
     }
     applySelectedStatus();
 }

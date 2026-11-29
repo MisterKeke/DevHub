@@ -6,7 +6,6 @@
 #ifdef Q_OS_WIN
 #include <cerrno>
 #include <cstdint>
-#include <cstring>
 #include <fcntl.h>
 #include <io.h>
 #include <system_error>
@@ -34,7 +33,8 @@ bool openLogFile(QFile& file, QString& error)
     }
     const int fd = _open_osfhandle(reinterpret_cast<std::intptr_t>(handle), _O_RDONLY | _O_BINARY);
     if (fd < 0) {
-        error = QString::fromLocal8Bit(std::strerror(errno));
+        const auto message = std::generic_category().message(errno);
+        error = QString::fromLocal8Bit(message.c_str());
         CloseHandle(handle);
         return false;
     }

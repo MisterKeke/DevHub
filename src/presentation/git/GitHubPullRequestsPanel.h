@@ -50,12 +50,12 @@ private:
     void loadCurrentTab();
     void renderOverview(const application::github::GitHubPullRequest& pullRequest);
     void renderSection(application::github::GitHubPullRequestSection section,
-                       const application::github::GitHubPullRequestSectionData& data);
+                       const application::github::GitHubPullRequestSectionData& sectionData);
     void updateCheckSelection();
     void applySelectedStatus();
     void filterRows();
     void updateSelectedStatus(application::github::GitHubPullRequestSection section,
-                              const application::github::GitHubPullRequestSectionData& data);
+                              const application::github::GitHubPullRequestSectionData& sectionData);
     void linkToPlannerTask();
     void notifyMonitorTarget();
     void updateSummary();
