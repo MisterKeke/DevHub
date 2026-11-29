@@ -55,6 +55,7 @@ Item {
         property string originFilter: ""
         property string selectedDate: ""
         property var savedTask: null
+        property bool rejectSave: false
         property string lastMovedTaskId: ""
         property string lastMovedStatus: ""
         property var listModel: listTasks
@@ -78,7 +79,15 @@ Item {
         function requestCreateAndLinkNote(taskId) {}
         function boardModel(status) { return emptyTasks }
         function statusCount(status) { return 0 }
-        function saveTask(values) { savedTask = values; return true }
+        function saveTask(values) {
+            if (rejectSave) {
+                error = "Invalid dependency"
+                changed()
+                return false
+            }
+            savedTask = values
+            return true
+        }
         function moveTask(taskId, status) { lastMovedTaskId = taskId; lastMovedStatus = status; return true }
         function setCollapsed(value) { collapsed = value }
         function setView(value) { view = value }
@@ -112,6 +121,7 @@ Item {
             plannerController.totalCount = 0
             listTasks.clear()
             plannerController.savedTask = null
+            plannerController.rejectSave = false
             panel.editorDirty = false
             dialog("plannerDiscardDialog").close()
             dialog("plannerTaskEditor").close()
@@ -200,6 +210,25 @@ Item {
             tryCompare(editor, "visible", false)
             tryCompare(discard, "visible", false)
             compare(plannerController.savedTask, null)
+        }
+        function test_failedCreateKeepsDraftOpen() {
+            plannerController.rejectSave = true
+            panel.openEditor("")
+            var editor = dialog("plannerTaskEditor")
+            tryCompare(editor, "opened", true)
+            var title = findChild(panel, "plannerTaskTitle")
+            title.text = "Draft to correct"
+            panel.selectedDependencyIds = ["invalid"]
+            panel.saveEditor()
+            compare(editor.opened, true)
+            compare(title.text, "Draft to correct")
+            compare(panel.selectedDependencyIds, ["invalid"])
+            compare(plannerController.savedTask, null)
+            plannerController.rejectSave = false
+            panel.selectedDependencyIds = []
+            panel.saveEditor()
+            tryCompare(editor, "visible", false)
+            compare(plannerController.savedTask.title, "Draft to correct")
         }
         function test_themeChanges() {
             panel.openEditor("")

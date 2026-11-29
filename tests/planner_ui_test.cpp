@@ -163,6 +163,143 @@ private slots:
         QCOMPARE(m_controller->tasks()->index(0, 0).data(PlannerTaskModel::IdRole).toString(), secondId);
     }
 
+    void editorSavesTaskAndRelationshipsAtomically()
+    {
+        using namespace domain::planner;
+        PlannerTask dependency;
+        dependency.title = QStringLiteral("Original dependency");
+        const auto original = m_service->createTask(m_workspaceA, dependency);
+        QVERIFY(original);
+        dependency.title = QStringLiteral("Replacement dependency");
+        const auto replacement = m_service->createTask(m_workspaceA, dependency);
+        QVERIFY(replacement);
+        const auto outside = m_service->createTask(m_workspaceB, dependency);
+        QVERIFY(outside);
+        const auto row = [](const QString& title, bool completed = false, const QString& id = {}) {
+            return QVariantMap{{QStringLiteral("id"), id}, {QStringLiteral("title"), title},
+                               {QStringLiteral("completed"), completed}};
+        };
+        QVERIFY2(m_controller->saveTask({
+            {QStringLiteral("title"), QStringLiteral("Editor task")},
+            {QStringLiteral("status"), QStringLiteral("in_progress")},
+            {QStringLiteral("tags"), QStringLiteral("original")},
+            {QStringLiteral("subtasks"), QVariantList{row(QStringLiteral("Keep")), row(QStringLiteral("Remove"))}},
+            {QStringLiteral("dependencyIds"), QStringList{original.value().id}}
+        }), qPrintable(m_controller->error()));
+        const auto tasks = m_service->listTasks(m_workspaceA, {});
+        QVERIFY(tasks);
+        const auto created = std::find_if(tasks.value().cbegin(), tasks.value().cend(), [](const auto& task) {
+            return task.title == QStringLiteral("Editor task");
+        });
+        QVERIFY(created != tasks.value().cend());
+        const auto id = created->id;
+        QCOMPARE(created->status, PlannerStatus::InProgress);
+        QCOMPARE(created->dependencyIds, QStringList{original.value().id});
+        QCOMPARE(created->subtasks.size(), 2);
+        const auto retainedId = created->subtasks.first().id;
+
+        QSignalSpy activityChanged(m_controller.get(), &presentation::overview::planner::PlannerController::activityChanged);
+        auto draft = m_controller->taskDetails(id);
+        draft.insert(QStringLiteral("title"), QStringLiteral("Mixed edit"));
+        draft.insert(QStringLiteral("status"), QStringLiteral("done"));
+        draft.insert(QStringLiteral("completed"), true);
+        draft.insert(QStringLiteral("tags"), QStringLiteral("updated, release"));
+        draft.insert(QStringLiteral("subtasks"), QVariantList{
+            row(QStringLiteral("New and complete"), true),
+            row(QStringLiteral("Renamed"), true, retainedId)});
+        draft.insert(QStringLiteral("dependencyIds"), QStringList{replacement.value().id});
+        QVERIFY2(m_controller->saveTask(draft), qPrintable(m_controller->error()));
+        QCOMPARE(activityChanged.size(), 1);
+        QCOMPARE(activityChanged.takeFirst().at(0).toString(), id);
+        const auto saved = m_service->getTask(m_workspaceA, id);
+        QVERIFY(saved);
+        QCOMPARE(saved.value().title, QStringLiteral("Mixed edit"));
+        QCOMPARE(saved.value().status, PlannerStatus::Done);
+        QVERIFY(saved.value().completed);
+        QCOMPARE(saved.value().revision, created->revision + 1);
+        QCOMPARE(saved.value().tags, (QStringList{QStringLiteral("release"), QStringLiteral("updated")}));
+        QCOMPARE(saved.value().dependencyIds, QStringList{replacement.value().id});
+        QCOMPARE(saved.value().subtasks.size(), 2);
+        QCOMPARE(saved.value().subtasks[0].title, QStringLiteral("New and complete"));
+        QVERIFY(saved.value().subtasks[0].completed);
+        QCOMPARE(saved.value().subtasks[0].position, 0);
+        QCOMPARE(saved.value().subtasks[1].id, retainedId);
+        QCOMPARE(saved.value().subtasks[1].title, QStringLiteral("Renamed"));
+        QVERIFY(saved.value().subtasks[1].completed);
+        QCOMPARE(saved.value().subtasks[1].position, 1);
+
+        QVERIFY(m_service->addDependency(m_workspaceA, original.value().id, id, original.value().revision));
+        const auto count = [this](const QString& table) {
+            QSqlQuery query(m_database->database());
+            return query.exec(QStringLiteral("SELECT COUNT(*) FROM %1").arg(table)) && query.next()
+                ? query.value(0).toInt() : -1;
+        };
+        const auto activityTable = QStringLiteral("planner_activity_events");
+        const int activityCount = count(activityTable);
+        QVERIFY(activityCount > 0);
+        auto rejected = m_controller->taskDetails(id);
+        rejected.insert(QStringLiteral("title"), QStringLiteral("Should roll back"));
+        rejected.insert(QStringLiteral("tags"), QStringLiteral("rollback"));
+        rejected.insert(QStringLiteral("subtasks"), QVariantList{row(QStringLiteral("Rollback subtask"))});
+        rejected.insert(QStringLiteral("dependencyIds"), QStringList{original.value().id});
+        QVERIFY(!m_controller->saveTask(rejected));
+        QVERIFY(m_controller->error().contains(QStringLiteral("cycle")));
+        const auto comparePersisted = [this, &id](const PlannerTask& expected) {
+            const auto actual = m_service->getTask(m_workspaceA, id);
+            QVERIFY(actual);
+            QCOMPARE(actual.value().title, expected.title);
+            QCOMPARE(actual.value().description, expected.description);
+            QCOMPARE(actual.value().status, expected.status);
+            QCOMPARE(actual.value().tags, expected.tags);
+            QCOMPARE(actual.value().dependencyIds, expected.dependencyIds);
+            QCOMPARE(actual.value().revision, expected.revision);
+            QCOMPARE(actual.value().updatedAtUtc, expected.updatedAtUtc);
+            QCOMPARE(actual.value().subtasks.size(), expected.subtasks.size());
+            for (qsizetype i = 0; i < expected.subtasks.size(); ++i) {
+                const auto& current = actual.value().subtasks[i];
+                const auto& before = expected.subtasks[i];
+                QCOMPARE(current.id, before.id);
+                QCOMPARE(current.position, before.position);
+                QCOMPARE(current.title, before.title);
+                QCOMPARE(current.completed, before.completed);
+            }
+        };
+        comparePersisted(saved.value());
+        QCOMPARE(count(activityTable), activityCount);
+
+        auto concurrent = saved.value();
+        concurrent.description = QStringLiteral("Changed after the editor opened");
+        const auto advanced = m_service->updateTask(concurrent, concurrent.revision);
+        QVERIFY(advanced);
+        m_controller->refresh();
+        const int activityAfterConcurrentEdit = count(activityTable);
+        QVERIFY(!m_controller->saveTask(rejected));
+        QVERIFY(m_controller->error().contains(QStringLiteral("changed since it was opened")));
+        comparePersisted(advanced.value());
+        QCOMPARE(count(activityTable), activityAfterConcurrentEdit);
+
+        const auto taskTable = QStringLiteral("planner_tasks");
+        const auto tagTable = QStringLiteral("planner_tags");
+        const auto subtaskTable = QStringLiteral("planner_subtasks");
+        const auto dependencyTable = QStringLiteral("planner_task_dependencies");
+        const int taskCount = count(taskTable);
+        const int tagCount = count(tagTable);
+        const int subtaskCount = count(subtaskTable);
+        const int dependencyCount = count(dependencyTable);
+        QVERIFY(!m_controller->saveTask({
+            {QStringLiteral("title"), QStringLiteral("Invalid new task")},
+            {QStringLiteral("tags"), QStringLiteral("uncommitted")},
+            {QStringLiteral("subtasks"), QVariantList{row(QStringLiteral("Uncommitted"))}},
+            {QStringLiteral("dependencyIds"), QStringList{replacement.value().id, outside.value().id}}
+        }));
+        QCOMPARE(count(taskTable), taskCount);
+        QCOMPARE(count(tagTable), tagCount);
+        QCOMPARE(count(subtaskTable), subtaskCount);
+        QCOMPARE(count(dependencyTable), dependencyCount);
+        QCOMPARE(count(activityTable), activityAfterConcurrentEdit);
+        QCOMPARE(activityChanged.size(), 0);
+    }
+
     void workspaceSwitchSettingsAndSessionBoundary()
     {
         QVariantMap draft{{QStringLiteral("title"), QStringLiteral("Alpha only")}};

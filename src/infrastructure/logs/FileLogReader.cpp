@@ -1,18 +1,61 @@
 #include "FileLogReader.h"
 
+#include <QDir>
 #include <QFileInfo>
+
+#ifdef Q_OS_WIN
+#include <cerrno>
+#include <cstdint>
+#include <cstring>
+#include <fcntl.h>
+#include <io.h>
+#include <system_error>
+#include <windows.h>
+#endif
 
 namespace devhub::infrastructure::logs {
 namespace {
 constexpr qint64 InitialTailBytes = 1024 * 1024;
 constexpr qint64 MaximumBytesPerPoll = 1024 * 1024;
 constexpr qint64 ChunkSize = 64 * 1024;
+
+bool openLogFile(QFile& file, QString& error)
+{
+#ifdef Q_OS_WIN
+    // Keep the read handle open across polls without preventing the writer from rotating the file.
+    const auto path = QDir::toNativeSeparators(file.fileName());
+    const HANDLE handle = CreateFileW(reinterpret_cast<LPCWSTR>(path.utf16()), GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) {
+        const auto message = std::system_category().message(static_cast<int>(GetLastError()));
+        error = QString::fromLocal8Bit(message.c_str());
+        return false;
+    }
+    const int fd = _open_osfhandle(reinterpret_cast<std::intptr_t>(handle), _O_RDONLY | _O_BINARY);
+    if (fd < 0) {
+        error = QString::fromLocal8Bit(std::strerror(errno));
+        CloseHandle(handle);
+        return false;
+    }
+    if (file.open(fd, QIODevice::ReadOnly, QFileDevice::AutoCloseHandle)) return true;
+    _close(fd);
+#else
+    if (file.open(QIODevice::ReadOnly)) return true;
+#endif
+    error = file.errorString();
+    return false;
+}
 }
 
-FileLogReader::FileLogReader(QObject* parent) : QObject(parent)
+FileLogReader::FileLogReader(QObject* parent, std::function<FileIdentity(const QFile&)> openFileIdentity)
+    : QObject(parent), m_openFileIdentity(std::move(openFileIdentity))
 {
     m_pollTimer.setInterval(1000);
-    connect(&m_pollTimer, &QTimer::timeout, this, &FileLogReader::poll);
+    connect(&m_pollTimer, &QTimer::timeout, this, [this] {
+        m_waitingForIdentity = false;
+        poll();
+    });
     connect(&m_watcher, &QFileSystemWatcher::fileChanged, this, [this] { poll(); updateWatcher(); });
     connect(&m_watcher, &QFileSystemWatcher::directoryChanged, this, [this] { poll(); updateWatcher(); });
 }
@@ -21,7 +64,7 @@ void FileLogReader::start(QString path)
 {
     stop();
     m_path = std::move(path);
-    openCurrentFile(false);
+    poll();
     m_pollTimer.start();
     updateWatcher();
 }
@@ -33,71 +76,96 @@ void FileLogReader::stop()
     if (!files.isEmpty()) m_watcher.removePaths(files);
     const QStringList directories = m_watcher.directories();
     if (!directories.isEmpty()) m_watcher.removePaths(directories);
-    m_file.close();
+    m_file.reset();
     m_path.clear();
     m_identity = {};
     m_partialLine.clear();
     m_offset = 0;
     m_discardFirstLine = false;
+    m_initialTail = true;
+    m_waitingForIdentity = false;
+    m_missing = false;
     m_decoder.reset();
 }
 
-void FileLogReader::openCurrentFile(bool fromBeginning)
+bool FileLogReader::openCurrentFile()
 {
-    m_file.close();
-    m_file.setFileName(m_path);
-    if (!m_file.open(QIODevice::ReadOnly)) {
-        const bool missingNow = !QFileInfo::exists(m_path);
-        if (missingNow != m_missing) emit sourceMissing(missingNow);
-        m_missing = missingNow;
-        if (!missingNow) emit readFailed(m_file.errorString());
-        m_identity = {};
-        return;
+    auto opened = std::make_unique<QFile>(m_path);
+    QString error;
+    if (!openLogFile(*opened, error)) {
+        emit readFailed(std::move(error));
+        return false;
     }
-    const FileIdentity nextIdentity = identifyFile(m_path);
-    if (m_identity.isValid() && nextIdentity.isValid() && nextIdentity != m_identity) emit sourceRotated();
+    const FileIdentity nextIdentity = m_openFileIdentity(*opened);
+    // The path may have rotated while the file was opening.
+    if (!nextIdentity.isValid() || identifyFile(m_path) != nextIdentity) {
+        m_waitingForIdentity = true;
+        return false;
+    }
+    const bool rotated = m_identity.isValid() && nextIdentity != m_identity;
+    const qint64 start = m_initialTail ? qMax(qint64{0}, opened->size() - InitialTailBytes)
+                                     : rotated ? 0 : m_offset;
+    if (!opened->seek(start)) {
+        emit readFailed(opened->errorString());
+        return false;
+    }
+    m_file = std::move(opened);
     m_identity = nextIdentity;
-    const qint64 size = m_file.size();
-    const qint64 start = (!fromBeginning && size > InitialTailBytes) ? size - InitialTailBytes : 0;
-    if (!m_file.seek(start)) {
-        emit readFailed(m_file.errorString());
-        return;
+    if (m_initialTail || rotated) {
+        m_offset = start;
+        m_discardFirstLine = start > 0;
+        m_partialLine.clear();
+        m_decoder.reset();
     }
-    m_offset = start;
-    m_discardFirstLine = start > 0;
-    m_partialLine.clear();
-    m_decoder.reset();
-    if (m_missing) emit sourceMissing(false);
-    m_missing = false;
-    poll();
+    m_initialTail = false;
+    if (rotated) emit sourceRotated();
+    return true;
 }
 
 void FileLogReader::poll()
 {
-    if (m_path.isEmpty()) return;
-    if (!QFileInfo::exists(m_path)) {
-        if (!m_missing) emit sourceMissing(true);
-        m_missing = true;
-        return;
-    }
+    if (m_path.isEmpty() || m_waitingForIdentity) return;
     const FileIdentity currentIdentity = identifyFile(m_path);
-    if (!m_file.isOpen() || !currentIdentity.isValid() || currentIdentity != m_identity) {
-        openCurrentFile(true);
-        updateWatcher();
-        return;
+    if (!currentIdentity.isValid()) {
+        if (!QFileInfo::exists(m_path)) {
+            m_initialTail = false;
+            if (!m_missing) {
+                m_missing = true;
+                emit sourceMissing(true);
+            }
+            return;
+        }
+        if (m_file) {
+            m_waitingForIdentity = true;
+            return;
+        }
     }
-    const qint64 size = QFileInfo(m_path).size();
-    if (size < m_offset) {
-        m_file.seek(0);
+    if (!m_file || currentIdentity != m_identity) {
+        if (!openCurrentFile()) return;
+        updateWatcher();
+    }
+    if (m_missing) {
+        m_missing = false;
+        updateWatcher();
+        emit sourceMissing(false);
+    }
+    if (!m_file) return;
+    if (m_file->size() < m_offset) {
+        if (!m_file->seek(0)) {
+            emit readFailed(m_file->errorString());
+            return;
+        }
         m_offset = 0;
+        m_discardFirstLine = false;
         m_partialLine.clear();
         m_decoder.reset();
         emit sourceRotated();
     }
+    if (!m_file) return;
     QByteArray batch;
     qint64 readThisPoll = 0;
     while (readThisPoll < MaximumBytesPerPoll) {
-        const QByteArray chunk = m_file.read(qMin(ChunkSize, MaximumBytesPerPoll - readThisPoll));
+        const QByteArray chunk = m_file->read(qMin(ChunkSize, MaximumBytesPerPoll - readThisPoll));
         if (chunk.isEmpty()) break;
         m_offset += chunk.size();
         readThisPoll += chunk.size();

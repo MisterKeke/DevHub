@@ -9,7 +9,10 @@
 namespace devhub::infrastructure::codex {
 class CodexRuntimeProfile final {
 public:
-    [[nodiscard]] static shared::common::Result<QStringList> launchArguments(QStringList disabledMcpServers = {});
+    static constexpr int featurePageSize = 200;
+    static constexpr int featureInventoryLimit = 512;
+    [[nodiscard]] static shared::common::Result<QStringList> launchArguments(QStringList disabledMcpServers = {},
+                                                                             bool disableImageTool = false);
     [[nodiscard]] static bool acceptsLaunch(const QStringList& arguments);
     [[nodiscard]] static QStringList rejectionReasons(const QJsonObject& configResult, const QJsonObject& requirementsResult);
     [[nodiscard]] static QStringList inventoryRejectionReasons(const QString& method, const QJsonObject& result,

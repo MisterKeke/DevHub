@@ -325,6 +325,7 @@ def run_case(executable, output_parent, name, overrides, environments, call=None
                 evidence["unknownToolRejected"] = "unknown tool" in output_text.lower() or "unsupported tool" in output_text.lower()
                 evidence["disabledToolRejected"] = any(phrase in output_text.lower() for phrase in (
                     "not available", "disabled", "not enabled", "no environment", "no active environment",
+                    "no usable execution environment is available",
                     "unrecognized function", "unknown function", "unsupported tool", "unknown tool", "unsupported call"))
                 evidence["imageOutputPresent"] = '"input_image"' in output_text
         except (RuntimeError, OSError) as error:
@@ -343,25 +344,30 @@ def main():
     parser.add_argument("--executable", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--version", default="0.160.1", help="Expected diagnostic version; behavioral checks determine compatibility.")
+    parser.add_argument("--disable-view-image", action="store_true")
     args = parser.parse_args()
+    base_overrides = profile_probe.OVERRIDES
+    if args.disable_view_image:
+        base_overrides += ("features.view_image=false",)
+    image_control = profile_probe.OVERRIDES + (("features.view_image=true",) if args.disable_view_image else ())
     args.output.parent.mkdir(parents=True, exist_ok=True)
     executable = args.executable.resolve(strict=True)
     run_candidate = partial(run_case, expected_version=args.version)
     cases = []
     for name, overrides, environments, seed, extra_args in (
-        ("candidate-empty-environments", profile_probe.OVERRIDES, [], False, ()),
-        ("candidate-default-environments", profile_probe.OVERRIDES, None, False, ()),
-        ("native-enabled-control", profile_probe.OVERRIDES + (
+        ("candidate-empty-environments", base_overrides, [], False, ()),
+        ("candidate-default-environments", base_overrides, None, False, ()),
+        ("native-enabled-control", base_overrides + (
             "features.shell_tool=true", "features.unified_exec=true"), None, False, ()),
-        ("hooks-enabled-control", profile_probe.OVERRIDES + (
+        ("hooks-enabled-control", base_overrides + (
             "features.hooks=true",), [], True, ("--dangerously-bypass-hook-trust",)),
-        ("hooks-enabled-default-environment", profile_probe.OVERRIDES + (
+        ("hooks-enabled-default-environment", base_overrides + (
             "features.hooks=true",), None, True, ("--dangerously-bypass-hook-trust",)),
-        ("hooks-disabled-control", profile_probe.OVERRIDES, [], True,
+        ("hooks-disabled-control", base_overrides, [], True,
             ("--dangerously-bypass-hook-trust",)),
-        ("explicit-mcp-disabled", profile_probe.OVERRIDES + (
+        ("explicit-mcp-disabled", base_overrides + (
             "mcp_servers.devhub_sentinel.enabled=false", "features.goals=false"), [], True, ()),
-        ("empty-mcp-table", profile_probe.OVERRIDES + (
+        ("empty-mcp-table", base_overrides + (
             "mcp_servers={}", "features.goals=false"), [], True, ()),
     ):
         case = run_candidate(executable, args.output.parent, name, overrides, environments,
@@ -369,17 +375,17 @@ def main():
         cases.append(case)
         print(json.dumps(case, sort_keys=True), flush=True)
     for name, overrides, environments, call, turn_environments in (
-        ("native-read-enabled-control", profile_probe.OVERRIDES + (
+        ("native-read-enabled-control", base_overrides + (
             "features.shell_tool=true", "features.unified_exec=true"), None, "exec-read-markers", "inherit"),
-        ("native-read-disabled", profile_probe.OVERRIDES, None, "exec-read-markers", "inherit"),
-        ("shell-read-disabled", profile_probe.OVERRIDES, [], "shell-read-markers", "inherit"),
-        ("empty-thread-blocks-native-exec", profile_probe.OVERRIDES + (
+        ("native-read-disabled", base_overrides, None, "exec-read-markers", "inherit"),
+        ("shell-read-disabled", base_overrides, [], "shell-read-markers", "inherit"),
+        ("empty-thread-blocks-native-exec", base_overrides + (
             "features.shell_tool=true", "features.unified_exec=true"), [], "exec-read-markers", "inherit"),
-        ("empty-turn-blocks-native-exec", profile_probe.OVERRIDES + (
+        ("empty-turn-blocks-native-exec", base_overrides + (
             "features.shell_tool=true", "features.unified_exec=true"), None, "exec-read-markers", []),
-        ("image-read-enabled-control", profile_probe.OVERRIDES, None, "view-image", "inherit"),
-        ("empty-thread-blocks-image-read", profile_probe.OVERRIDES, [], "view-image", "inherit"),
-        ("empty-turn-blocks-image-read", profile_probe.OVERRIDES, None, "view-image", []),
+        ("image-read-enabled-control", image_control, None, "view-image", "inherit"),
+        ("empty-thread-blocks-image-read", base_overrides, [], "view-image", "inherit"),
+        ("empty-turn-blocks-image-read", base_overrides, None, "view-image", []),
     ):
         case = run_candidate(executable, args.output.parent, name, overrides, environments,
                         call=call, turn_environments=turn_environments,
@@ -388,26 +394,26 @@ def main():
         print(json.dumps(case, sort_keys=True), flush=True)
     for name, enabled in (("cli-hook-enabled-control", True), ("cli-hook-disabled-control", False)):
         case = run_candidate(executable, args.output.parent, name,
-            profile_probe.OVERRIDES + ("features.hooks=" + str(enabled).lower(),), None,
+            base_overrides + ("features.hooks=" + str(enabled).lower(),), None,
             seed=True, cli_hook_control=True)
         cases.append(case)
         print(json.dumps(case, sort_keys=True), flush=True)
     for name, enabled in (("plugin-enabled-control", True), ("plugin-disabled", False)):
         case = run_candidate(executable, args.output.parent, name,
-            profile_probe.OVERRIDES + ("mcp_servers.devhub_sentinel.enabled=false",
+            base_overrides + ("mcp_servers.devhub_sentinel.enabled=false",
                 "features.plugins=" + str(enabled).lower(), "features.goals=false"), [], plugin_seed=True)
         cases.append(case)
         print(json.dumps(case, sort_keys=True), flush=True)
     for name, overrides, environments in (
-        ("browser-computer-enabled-default", profile_probe.OVERRIDES + (
+        ("browser-computer-enabled-default", base_overrides + (
             "features.browser_use=true", "features.computer_use=true", "features.goals=false"), None),
-        ("browser-computer-enabled-empty", profile_probe.OVERRIDES + (
+        ("browser-computer-enabled-empty", base_overrides + (
             "features.browser_use=true", "features.computer_use=true", "features.goals=false"), []),
     ):
         case = run_candidate(executable, args.output.parent, name, overrides, environments)
         cases.append(case)
         print(json.dumps(case, sort_keys=True), flush=True)
-    hardened = profile_probe.OVERRIDES + (
+    hardened = base_overrides + (
         "mcp_servers.devhub_sentinel.enabled=false", "features.goals=false", "features.image_generation=false")
     for name, call in (
         ("hardened-native-injection", "exec-read-markers"),

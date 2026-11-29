@@ -8,6 +8,7 @@
 #include <QHash>
 #include <QDeadlineTimer>
 #include <QThread>
+#include <algorithm>
 
 namespace devhub::infrastructure::codex {
 using namespace application::assistant;
@@ -102,6 +103,33 @@ public:
             if (!keywords.contains(it.key()) && !annotation(it.key())) return false;
         return true;
     }
+    QJsonArray selectedVariants(const QJsonArray& variants, const QString& file,
+                                const QStringList& selectedTags, bool objectTag)
+    {
+        QHash<QString, QJsonValue> byTag;
+        for (const auto& value : variants) {
+            Node variant{value, file};
+            const auto object = resolve(variant).toObject();
+            auto selector = object;
+            if (objectTag) {
+                if (!object.value("required").toArray().contains("type")) return {};
+                Node tag{object.value("properties").toObject().value("type"), variant.file};
+                selector = resolve(tag).toObject();
+            }
+            const auto tags = selector.contains("const") ? QJsonArray{selector.value("const")}
+                                                        : selector.value("enum").toArray();
+            if (tags.size() != 1 || !tags.first().isString()) return {};
+            const auto tag = tags.first().toString();
+            if (byTag.contains(tag)) return {};
+            byTag.insert(tag, value);
+        }
+        QJsonArray result;
+        for (const auto& tag : selectedTags) {
+            if (!byTag.contains(tag)) return {};
+            result.append(byTag.value(tag));
+        }
+        return result;
+    }
     bool same(Node expected, Node actual, bool outbound, int depth = 0) {
         if (!withinLimits()) return false;
         if (depth > 64) { failure = CodexCompatibilityReason::SchemaLimit; return false; }
@@ -109,6 +137,15 @@ public:
             + QChar('|') + actual.file + QChar('|') + actual.shape.toObject().value("$ref").toString()
             + (outbound ? "|out" : "|in");
         const bool referenced = expected.shape.toObject().contains("$ref") && actual.shape.toObject().contains("$ref");
+        const auto reference = expected.file == "baseline.json" ? expected.shape.toObject().value("$ref").toString() : QString{};
+        // Threads and turns only admit text user messages. Other account modes
+        // cannot authorize ChatGPT operations, and the plan label grants no access.
+        const bool textInput = reference == "#/definitions/UserInput";
+        const bool account = !outbound && reference == "#/definitions/Account";
+        const bool authMode = !outbound && reference == "#/definitions/AuthMode";
+        const bool threadItem = !outbound && reference == "#/definitions/ThreadItem";
+        const bool informationalEnum = !outbound && (reference == "#/definitions/PlanType"
+            || reference == "#/definitions/HookEventName");
         if (referenced && matchedReferences.contains(pair)) return true;
         if (referenced && visiting.contains(pair)) { ++recursiveAssumptions; return true; }
         const auto left = resolve(expected), right = resolve(actual);
@@ -116,6 +153,9 @@ public:
         if (!left.isObject() || !right.isObject()) return left == right;
         auto a = left.toObject(), b = right.toObject();
         if (!supported(a) || !supported(b)) { failure = CodexCompatibilityReason::SchemaUnsupported; return false; }
+        // Error details never grant access. The client uses only the exact
+        // unauthorized marker and emits a generic message for anything else.
+        if (!outbound && reference == "#/definitions/CodexErrorInfo") return true;
         if (referenced) visiting.insert(pair);
         const auto assumptionsBefore = recursiveAssumptions;
         const auto finish = [this, &pair, referenced, assumptionsBefore](bool result) {
@@ -128,13 +168,30 @@ public:
             return result;
         };
         for (auto* node : {&a, &b}) if (node->contains("const")) { node->insert("enum", QJsonArray{node->take("const")}); }
+        // These branches already require objects. Some generators repeat the
+        // object constraint on the union to attach informational item fields.
+        if (threadItem && !a.contains("type") && b.value("type") == "object") b.remove("type");
         // Keep unions conservative: output enums include statuses, identities and
         // tool discriminators. Never guess semantics for a new actionable variant.
         for (const auto& key : {"type", "enum", "minimum", "maximum", "minLength"})
-            if (a.value(key) != b.value(key)) return finish(false);
+            if (!(informationalEnum && qstrcmp(key, "enum") == 0) && a.value(key) != b.value(key)) return finish(false);
         for (const auto& key : {"oneOf", "anyOf", "allOf"}) {
             if (a.contains(key) != b.contains(key)) return finish(false);
-            const auto alts = a.value(key).toArray(), candidates = b.value(key).toArray();
+            auto alts = a.value(key).toArray(), candidates = b.value(key).toArray();
+            if ((textInput || account || authMode || threadItem) && qstrcmp(key, "oneOf") == 0 && a.contains(key)) {
+                QStringList tags;
+                if (threadItem) {
+                    tags = CodexWireContract::textThreadItemTypes();
+                    tags.append("dynamicToolCall"); // Still requires verified policy and the offered inventory.
+                } else tags = {textInput ? QStringLiteral("text") : QStringLiteral("chatgpt")};
+                alts = selectedVariants(alts, expected.file, tags, !authMode);
+                candidates = selectedVariants(candidates, actual.file, tags, !authMode);
+                if (alts.isEmpty() || candidates.isEmpty()) return finish(false);
+                for (qsizetype i = 0; i < alts.size(); ++i)
+                    if (!same({alts.at(i), expected.file}, {candidates.at(i), actual.file}, outbound, depth + 1))
+                        return finish(false);
+                continue;
+            }
             if (alts.size() != candidates.size()) return finish(false);
             QSet<int> matched;
             for (const auto& variant : alts) {
@@ -218,33 +275,69 @@ CodexCompatibilityReport CodexSchemaSurface::inspect(const QJsonObject& files)
     report.reason = CodexCompatibilityReason::ProtocolRequirementMissing;
     report.explanation = "The executable does not expose the protocol surface required by DevHub.";
     if (files.contains("baseline.json")) { report.reason = CodexCompatibilityReason::SchemaMalformed; return report; }
+    QString failedContract;
+    QString compatibleAdapter;
+    bool compatibleTools = false;
+    bool resumeSupported = false;
+    const QStringList resumeContracts{"ClientRequest:thread/resume", "Response:ThreadResumeResponse"};
     for (const auto& profile : CodexProtocolProfile::profiles()) {
         const CodexWireContract wire(profile.snapshotVersion);
         const auto snapshot = consumedSnapshot(wire.snapshot());
         Comparison comparison; comparison.files = files;
         comparison.files.insert("baseline.json", snapshot);
-        bool matches = true;
-        const auto contracts = snapshot.value("contracts").toObject();
+        auto contracts = snapshot.value("contracts").toObject();
+        const auto matches = [&comparison](const QString& key, const QJsonValue& schema) {
+            const auto actual = comparison.contract(key);
+            const bool outbound = key.startsWith("Client") || (key.startsWith("Response:")
+                && (key.contains("ApprovalResponse") || key.contains("DynamicToolCallResponse")
+                    || key.contains("ToolRequestUserInputResponse") || key.contains("ElicitationRequestResponse")));
+            return !actual.file.isEmpty() && comparison.same({schema, "baseline.json"}, actual, outbound);
+        };
+        bool coreMatches = true;
+        for (const auto& key : resumeContracts) contracts.remove(key);
         for (auto it = contracts.begin(); it != contracts.end(); ++it) {
-            const auto actual = comparison.contract(it.key());
-            const bool outbound = it.key().startsWith("Client") || (it.key().startsWith("Response:")
-                && (it.key().contains("ApprovalResponse") || it.key().contains("DynamicToolCallResponse")
-                    || it.key().contains("ToolRequestUserInputResponse") || it.key().contains("ElicitationRequestResponse")));
-            if (actual.file.isEmpty() || !comparison.same({it.value(), "baseline.json"}, actual, outbound)) { matches = false; break; }
+            // The runtime denies other server requests without using their parameters.
+            // The denial response contracts below are still required.
+            if (it.key().startsWith("ServerRequest:") && it.key() != "ServerRequest:item/tool/call") continue;
+            if (matches(it.key(), it.value())) continue;
+            failedContract = it.key().section(':', 1);
+            coreMatches = false;
+            break;
         }
-        if (matches) {
-            report.protocolCompatible = true; report.adapter = profile.id;
-            report.schemaIdentity = identity(files);
-            report.dynamicTools = profile.dynamicTools; report.resume = true;
-            report.state = CodexCompatibilityState::VerificationRequired;
-            report.reason = CodexCompatibilityReason::RuntimeVerificationRequired;
-            report.explanation = "Protocol compatible. Runtime restrictions still require verification before sending.";
-            report.evidence = {"executable-schema-surface-v1"};
-            return report;
+        if (coreMatches) {
+            const auto allContracts = snapshot.value("contracts").toObject();
+            const bool resumeMatches = std::all_of(resumeContracts.cbegin(), resumeContracts.cend(),
+                [&](const QString& key) { return matches(key, allContracts.value(key)); });
+            if (comparison.failure == CodexCompatibilityReason::Cancelled
+                || comparison.failure == CodexCompatibilityReason::SchemaDeadline) {
+                report.reason = comparison.failure;
+                break;
+            }
+            if (compatibleAdapter.isEmpty() || resumeMatches) {
+                compatibleAdapter = profile.id;
+                compatibleTools = profile.dynamicTools;
+                resumeSupported = resumeMatches;
+            }
+            if (resumeMatches) break;
         }
         if (comparison.failure != CodexCompatibilityReason::ProtocolRequirementMissing) report.reason = comparison.failure;
         if (comparison.failure == CodexCompatibilityReason::Cancelled || comparison.failure == CodexCompatibilityReason::SchemaDeadline) break;
     }
+    if (!compatibleAdapter.isEmpty() && report.reason != CodexCompatibilityReason::Cancelled
+        && report.reason != CodexCompatibilityReason::SchemaDeadline) {
+        report.protocolCompatible = true;
+        report.adapter = compatibleAdapter;
+        report.schemaIdentity = identity(files);
+        report.dynamicTools = compatibleTools;
+        report.resume = resumeSupported;
+        report.state = CodexCompatibilityState::VerificationRequired;
+        report.reason = CodexCompatibilityReason::RuntimeVerificationRequired;
+        report.explanation = "Protocol compatible. Runtime restrictions still require verification before sending.";
+        report.evidence = {"executable-schema-surface-v1"};
+        return report;
+    }
+    if (report.reason == CodexCompatibilityReason::ProtocolRequirementMissing && !failedContract.isEmpty())
+        report.explanation = QStringLiteral("The executable does not expose the protocol DevHub requires for %1.").arg(failedContract);
     if (report.reason == CodexCompatibilityReason::SchemaUnsupported)
         report.explanation = "A required schema uses a construct DevHub cannot safely compare.";
     if (report.reason == CodexCompatibilityReason::SchemaMalformed)

@@ -40,6 +40,9 @@ public:
     void cancelDashboardRequests();
     void loadPullRequests(const GitHubRepository& repository, QString state, int page);
     void loadPullRequestDetails(const GitHubRepository& repository, int number);
+    void loadPullRequestSection(GitHubPullRequestSection section);
+    void loadPullRequestRunJobs(qint64 runId);
+    void loadPullRequestJobLogs(qint64 jobId);
     void loadWorkflowHistory(const GitHubRepository& repository, int page);
     void loadWorkflowRunJobs(const GitHubRepository& repository, qint64 runId);
     void loadWorkflowJobLogs(const GitHubRepository& repository, qint64 jobId);
@@ -53,8 +56,14 @@ signals:
     void deviceFlowFinished(bool succeeded, QString message);
     void pullRequestsLoaded(QVector<devhub::application::github::GitHubPullRequest> pullRequests,
                             bool hasMore, int page, QString error);
-    void pullRequestDetailsLoaded(devhub::application::github::GitHubPullRequestDetails details,
+    void pullRequestDetailsLoaded(devhub::application::github::GitHubPullRequest pullRequest,
                                   QString error);
+    void pullRequestSectionLoaded(int number, devhub::application::github::GitHubPullRequestSection section,
+                                  devhub::application::github::GitHubPullRequestSectionData data);
+    void pullRequestRunJobsLoaded(qint64 runId,
+                                  QVector<devhub::application::github::GitHubWorkflowJob> jobs,
+                                  QString error);
+    void pullRequestJobLogsLoaded(qint64 jobId, QString text, bool truncated, QString error);
     void workflowRunJobsLoaded(qint64 runId,
                                QVector<devhub::application::github::GitHubWorkflowJob> jobs,
                                QString error);
@@ -66,10 +75,11 @@ signals:
 private:
     using JsonCallback = std::function<void(QJsonDocument, QString, int, QByteArray)>;
     struct TokenResponse;
+    struct PullRequestSelection;
     void performRequest(QNetworkRequest request, QByteArray method, QByteArray payload,
                         JsonCallback completion, qsizetype responseLimit,
                         bool deviceFlowRequest, quint64 flowGeneration, bool authRequest = false,
-                        bool monitorRequest = false);
+                        bool monitorRequest = false, bool pullRequestRequest = false);
 
     void setConnection(GitHubConnection::State state, QString message = {});
     void restoreCredentials();
@@ -86,7 +96,11 @@ private:
                     quint64 flowGeneration = 0, bool monitorRequest = false);
     void requestApiWithToken(QString path, QString accessToken, JsonCallback completion,
                              bool deviceFlowRequest = false, quint64 flowGeneration = 0,
-                             bool authRequest = false, bool monitorRequest = false);
+                             bool authRequest = false, bool monitorRequest = false,
+                             bool pullRequestRequest = false);
+    void requestPullRequestApi(QString path, JsonCallback completion);
+    void clearPullRequestDetails();
+    void loadJobLogs(const GitHubRepository& repository, qint64 jobId, bool pullRequestRequest);
     [[nodiscard]] bool persistCredentials(const GitHubCredentials& credentials, QString& error);
     [[nodiscard]] static std::optional<TokenResponse> parseTokenResponse(const QJsonDocument& document,
                                                                           QString& errorCode);
@@ -106,6 +120,8 @@ private:
     QPointer<QNetworkReply> m_authApiReply;
     QVector<QPointer<QNetworkReply>> m_dashboardReplies;
     QVector<QPointer<QNetworkReply>> m_monitorReplies;
+    QVector<QPointer<QNetworkReply>> m_pullRequestReplies;
+    std::unique_ptr<PullRequestSelection> m_pullRequestSelection;
     GitHubConnection m_connection;
     GitHubCredentials m_credentials;
     QString m_deviceCode;
@@ -118,6 +134,7 @@ private:
     QVector<std::function<void(bool, QString)>> m_refreshWaiters;
     quint64 m_flowGeneration = 0;
     quint64 m_dashboardGeneration = 0;
+    quint64 m_pullRequestGeneration = 0;
     quint64 m_monitorGeneration = 0;
 };
 

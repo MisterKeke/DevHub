@@ -99,10 +99,14 @@ The dedicated schema comparator supports per-file and aggregate layouts,
 references, escapes from the bundle, unsupported constraints and excessive
 recursion/work. Reference names and union ordering do not need to match. Required
 methods and consumed fields are compared rather than the whole generated bundle.
-New mandatory request fields, missing identity/history/policy requirements and
-changed actionable enums fail. Type/constraint changes are deliberately
-conservative. Generated schemas are never installed in the limited value
-validator; that validator continues using reviewed adapter snapshots.
+Text chat checks the text input variant, the ChatGPT account variant and the
+thread items the client handles. Changes to unused variants or informational
+labels can pass without an adapter update. The runtime still denies unsupported
+account modes, actionable items and server requests. New mandatory fields in
+sent requests and changes to identity, policy and supported action constraints
+fail compatibility. The adapter tests resume separately. If only resume fails,
+DevHub can start new chats and preserves saved conversation metadata for a
+compatible runtime. The value validator uses reviewed adapter snapshots.
 
 `tools/freeze-codex-contract.py` normalizes the corresponding supported layouts
 for deterministic offline fixture maintenance. It does not execute Codex.
@@ -126,6 +130,14 @@ enabled inherited server still triggers the single bounded child-only relaunch
 when its inventory arrives first; unrelated restriction failures prevent retry.
 No shared configuration files are changed.
 
+If the feature inventory advertises `view_image`, DevHub requires a
+child-process override disabling it. The single restricted relaunch can apply
+that override together with inherited MCP restrictions. The next inventory
+and effective configuration must both corroborate the restriction before the
+offline checks run with the same image-tool policy.
+The feature inventory can span multiple pages. DevHub caps the number of
+pages and entries and rejects repeated cursors or an incomplete inventory.
+
 The verification worker closes its unused input pipe, and every noninteractive
 CLI control receives null stdin explicitly. This prevents `codex exec` from
 waiting for desktop-owned input before consuming its synthetic prompt. Hook
@@ -133,11 +145,14 @@ controls require a successful CLI exit and a local model round trip; timeouts
 produce failed evidence and still close the local server. Failed verification
 shows a reviewed check label without exposing raw stderr or protocol payloads.
 
-Settings' **Verify runtime restrictions** explicitly runs the embedded synthetic
-capability harness, followed by the current dynamic-tool inventory check. Helpers
-are extracted from application resources into a disposable directory and run
-with native Python 3 in isolated mode. No executable/script/verdict path can be
-supplied through settings. The harness uses disposable homes, local synthetic
+DevHub automatically starts the embedded synthetic capability harness when a
+ChatGPT account and the effective runtime profile have passed their checks and
+the current executable lacks matching evidence. It runs at most once per
+connection automatically. Settings' **Verify runtime restrictions** can retry
+or cancel the verification. The harness also checks the current dynamic-tool
+inventory. Helpers are extracted from application resources into a disposable
+directory and run with native Python 3 in isolated mode. Settings cannot
+supply executable, script or verdict paths. The harness uses disposable homes, local synthetic
 files and a loopback scripted model, including positive and negative controls for
 shell/native access, hooks, inherited MCP, plugins, environment suppression,
 injected tool calls and offered tool inventory. No credentials or real inference

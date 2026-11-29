@@ -22,6 +22,31 @@ QDateTime nowUtc(shared::time::IApplicationClock &clock)
 }
 } // namespace
 
+Result<PlannerTask> PlannerService::saveTask(QString workspaceId, PlannerTask task,
+                                            std::optional<qint64> expectedRevision)
+{
+    task.workspaceId = std::move(workspaceId);
+    task.updatedAtUtc = nowUtc(m_clock);
+    if (!expectedRevision) {
+        task.id = m_ids.create().toString(QUuid::WithoutBraces);
+        task.revision = 1;
+        task.createdAtUtc = task.updatedAtUtc;
+    } else {
+        task.revision = *expectedRevision;
+    }
+    const auto status = task.status;
+    task = domain::planner::PlannerRules::withStatus(std::move(task), status);
+    for (qsizetype i = 0; i < task.subtasks.size(); ++i) {
+        auto& subtask = task.subtasks[i];
+        if (subtask.id.isEmpty())
+            subtask.id = m_ids.create().toString(QUuid::WithoutBraces);
+        subtask.position = static_cast<int>(i);
+    }
+    const auto validation = m_validation.validateTask(task);
+    if (!validation) return Result<PlannerTask>::failure(validation.error());
+    return m_repository.saveTask(std::move(task), expectedRevision);
+}
+
 Result<PlannerTask> PlannerService::createTask(QString workspaceId, PlannerTask task)
 {
     task.id = m_ids.create().toString(QUuid::WithoutBraces);

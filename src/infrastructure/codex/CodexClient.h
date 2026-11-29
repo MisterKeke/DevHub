@@ -101,6 +101,7 @@ private:
     QString m_configurationStamp;
     QSet<QString> m_sessionBehaviorEvidence;
     quint64 m_behaviorVerificationGeneration = 0;
+    bool m_automaticVerificationAttempted = false;
     QHash<qint64, Pending> m_pending;
     QHash<QByteArray, QByteArray> m_serverRequests;
     QSet<QByteArray> m_resolvedServerRequests;
@@ -144,6 +145,9 @@ private:
     bool m_runtimeInventoriesVerified = false;
     QSet<QString> m_inventoryReplies;
     QString m_inventoryFailure;
+    bool m_imageToolAdvertised = false;
+    QJsonArray m_featureInventory;
+    QSet<QString> m_featureCursors;
     std::optional<QJsonObject> m_mcpInventory;
     application::assistant::CodexAccount m_account;
     application::assistant::CodexThreadBinding m_thread;

@@ -4,6 +4,7 @@
 #include <QJsonObject>
 #include <QNetworkRequest>
 #include <QRegularExpression>
+#include <QSet>
 #include <QThread>
 #include <QTimeZone>
 #include <QUrlQuery>
@@ -93,6 +94,45 @@ bool trustedLogDownloadUrl(const QUrl& url)
         || host == QStringLiteral("githubusercontent.com");
 }
 
+GitHubWorkflowRun parseWorkflowRun(const QJsonObject& object)
+{
+    GitHubWorkflowRun run;
+    run.id = object.value(QStringLiteral("id")).toVariant().toLongLong();
+    run.name = boundedText(object.value(QStringLiteral("name")), 256);
+    run.status = boundedText(object.value(QStringLiteral("status")), 64);
+    run.conclusion = boundedText(object.value(QStringLiteral("conclusion")), 64);
+    run.headSha = boundedText(object.value(QStringLiteral("head_sha")), 64);
+    run.htmlUrl = boundedText(object.value(QStringLiteral("html_url")), 2048);
+    run.startedAtUtc = dateValue(object.value(QStringLiteral("run_started_at")));
+    if (!run.startedAtUtc.isValid()) run.startedAtUtc = dateValue(object.value(QStringLiteral("created_at")));
+    run.completedAtUtc = dateValue(object.value(QStringLiteral("updated_at")));
+    return run;
+}
+
+QVector<GitHubWorkflowJob> parseWorkflowJobs(const QJsonArray& array)
+{
+    QVector<GitHubWorkflowJob> jobs;
+    for (const auto& value : array) {
+        if (!value.isObject()) continue;
+        const auto object = value.toObject();
+        GitHubWorkflowJob job;
+        job.id = object.value(QStringLiteral("id")).toVariant().toLongLong();
+        job.name = boundedText(object.value(QStringLiteral("name")), 256);
+        job.status = boundedText(object.value(QStringLiteral("status")), 64);
+        job.conclusion = boundedText(object.value(QStringLiteral("conclusion")), 64);
+        job.htmlUrl = boundedText(object.value(QStringLiteral("html_url")), 2048);
+        job.startedAtUtc = dateValue(object.value(QStringLiteral("started_at")));
+        job.completedAtUtc = dateValue(object.value(QStringLiteral("completed_at")));
+        for (const auto& stepValue : object.value(QStringLiteral("steps")).toArray()) {
+            const auto step = stepValue.toObject();
+            if (step.value(QStringLiteral("conclusion")).toString() == QStringLiteral("failure"))
+                job.failedSteps.push_back(boundedText(step.value(QStringLiteral("name")), 256));
+        }
+        jobs.push_back(std::move(job));
+    }
+    return jobs;
+}
+
 QString oauthErrorMessage(const QString& code)
 {
     if (code == QStringLiteral("authorization_pending")) return QObject::tr("Waiting for authorization in your browser.");
@@ -133,6 +173,21 @@ struct GitHubService::TokenResponse final
     QString error;
 };
 
+struct GitHubService::PullRequestSelection final
+{
+    struct RunJobs {
+        QVector<GitHubWorkflowJob> jobs;
+        QString error;
+        bool ready = false;
+    };
+    GitHubRepository repository;
+    int number = 0;
+    std::optional<GitHubPullRequest> pullRequest;
+    QSet<GitHubPullRequestSection> requestedSections;
+    QSet<qint64> workflowRunIds;
+    QHash<qint64, RunJobs> runJobs;
+};
+
 GitHubService::GitHubService(QString clientId, QString localAccountId, CredentialStore credentialStore,
                              QObject* parent, QNetworkAccessManager* network)
     : QObject(parent), m_clientId(std::move(clientId)), m_localAccountId(std::move(localAccountId)),
@@ -142,7 +197,7 @@ GitHubService::GitHubService(QString clientId, QString localAccountId, Credentia
     Q_ASSERT(QThread::currentThread() == thread());
     qRegisterMetaType<GitHubConnection>();
     qRegisterMetaType<QVector<GitHubPullRequest>>();
-    qRegisterMetaType<GitHubPullRequestDetails>();
+    qRegisterMetaType<GitHubPullRequestSectionData>();
     qRegisterMetaType<GitHubMonitorSnapshot>();
     m_pollTimer.setSingleShot(true);
     m_pollTimer.setTimerType(Qt::CoarseTimer);
@@ -645,9 +700,11 @@ void GitHubService::requestOAuth(QByteArray form, QString endpoint, JsonCallback
 void GitHubService::requestApi(QString path, JsonCallback completion, bool deviceFlowRequest,
                                quint64 flowGeneration, bool monitorRequest)
 {
+    const auto generation = monitorRequest ? m_monitorGeneration : m_dashboardGeneration;
     ensureValidToken([this, path = std::move(path), completion = std::move(completion),
-                      deviceFlowRequest, flowGeneration, monitorRequest](bool ok, QString error) mutable {
+                      deviceFlowRequest, flowGeneration, monitorRequest, generation](bool ok, QString error) mutable {
         if (deviceFlowRequest && flowGeneration != m_flowGeneration) return;
+        if (!deviceFlowRequest && generation != (monitorRequest ? m_monitorGeneration : m_dashboardGeneration)) return;
         if (!ok) { completion({}, error, 0, {}); return; }
         requestApiWithToken(std::move(path), m_credentials.accessToken, std::move(completion),
                             deviceFlowRequest, flowGeneration, false, monitorRequest);
@@ -656,7 +713,7 @@ void GitHubService::requestApi(QString path, JsonCallback completion, bool devic
 
 void GitHubService::requestApiWithToken(QString path, QString accessToken, JsonCallback completion,
                                        bool deviceFlowRequest, quint64 flowGeneration, bool authRequest,
-                                       bool monitorRequest)
+                                       bool monitorRequest, bool pullRequestRequest)
 {
     QUrl url(QString::fromLatin1(ApiRoot) + path);
     if (!url.isValid() || url.scheme() != QStringLiteral("https")
@@ -670,19 +727,43 @@ void GitHubService::requestApiWithToken(QString path, QString accessToken, JsonC
     request.setRawHeader("Authorization", QByteArray("Bearer ") + accessToken.toUtf8());
     request.setTransferTimeout(RequestTimeoutMs);
     performRequest(std::move(request), "GET", {}, std::move(completion), ApiResponseLimit,
-                   deviceFlowRequest, flowGeneration, authRequest, monitorRequest);
+                   deviceFlowRequest, flowGeneration, authRequest, monitorRequest, pullRequestRequest);
+}
+
+void GitHubService::requestPullRequestApi(QString path, JsonCallback completion)
+{
+    const auto generation = m_pullRequestGeneration;
+    ensureValidToken([this, generation, path = std::move(path), completion = std::move(completion)]
+                     (bool ok, QString error) mutable {
+        if (generation != m_pullRequestGeneration) return;
+        if (!ok) { completion({}, std::move(error), 0, {}); return; }
+        requestApiWithToken(std::move(path), m_credentials.accessToken, std::move(completion),
+                            false, 0, false, false, true);
+    });
 }
 
 void GitHubService::performRequest(QNetworkRequest request, QByteArray method, QByteArray payload,
                                    JsonCallback completion, qsizetype responseLimit,
                                    bool deviceFlowRequest, quint64 flowGeneration, bool authRequest,
-                                   bool monitorRequest)
+                                   bool monitorRequest, bool pullRequestRequest)
 {
     auto* reply = m_network->sendCustomRequest(request, method, std::move(payload));
+    QVector<QPointer<QNetworkReply>>* trackedReplies = nullptr;
+    const quint64* activeGeneration = nullptr;
     if (deviceFlowRequest) m_flowProfileReply = reply;
     else if (authRequest) m_authApiReply = reply;
-    else if (monitorRequest) m_monitorReplies.push_back(reply);
-    else m_dashboardReplies.push_back(reply);
+    else if (monitorRequest) {
+        trackedReplies = &m_monitorReplies;
+        activeGeneration = &m_monitorGeneration;
+    } else if (pullRequestRequest) {
+        trackedReplies = &m_pullRequestReplies;
+        activeGeneration = &m_pullRequestGeneration;
+    } else {
+        trackedReplies = &m_dashboardReplies;
+        activeGeneration = &m_dashboardGeneration;
+    }
+    if (trackedReplies) trackedReplies->push_back(reply);
+    const quint64 generation = activeGeneration ? *activeGeneration : 0;
     auto body = std::make_shared<QByteArray>();
     auto tooLarge = std::make_shared<bool>(false);
     connect(reply, &QIODevice::readyRead, this, [reply, body, tooLarge, responseLimit] {
@@ -696,8 +777,12 @@ void GitHubService::performRequest(QNetworkRequest request, QByteArray method, Q
     });
     connect(reply, &QNetworkReply::finished, this,
         [this, reply, body, tooLarge, completion = std::move(completion), deviceFlowRequest,
-         flowGeneration, authRequest, monitorRequest]() mutable {
+         flowGeneration, authRequest, trackedReplies, activeGeneration, generation]() mutable {
             if (deviceFlowRequest && flowGeneration != m_flowGeneration) { reply->deleteLater(); return; }
+            if (trackedReplies) {
+                trackedReplies->removeAll(reply);
+                if (generation != *activeGeneration) { reply->deleteLater(); return; }
+            }
             const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
             const auto errorCode = reply->error();
             QString error;
@@ -737,17 +822,10 @@ void GitHubService::performRequest(QNetworkRequest request, QByteArray method, Q
             } else if (error.isEmpty() && errorCode != QNetworkReply::NoError && status == 0)
                 error = tr("The GitHub API request failed.");
             const QByteArray link = reply->rawHeader("Link");
-            if (monitorRequest) {
-                for (auto it = m_monitorReplies.begin(); it != m_monitorReplies.end();) {
-                    if (!*it || *it == reply) it = m_monitorReplies.erase(it); else ++it;
-                }
-            } else if (!deviceFlowRequest && !authRequest) {
-                for (auto it = m_dashboardReplies.begin(); it != m_dashboardReplies.end();) {
-                    if (!*it || *it == reply) it = m_dashboardReplies.erase(it); else ++it;
-                }
-            } else if (deviceFlowRequest && m_flowProfileReply == reply) m_flowProfileReply = nullptr;
+            if (deviceFlowRequest && m_flowProfileReply == reply) m_flowProfileReply = nullptr;
             else if (authRequest && m_authApiReply == reply) m_authApiReply = nullptr;
             reply->deleteLater();
+            if (activeGeneration && generation != *activeGeneration) return;
             if (!error.isEmpty()) completion({}, error, status, link);
             else completion(document, {}, status, link);
         });
@@ -774,15 +852,27 @@ void GitHubService::disconnectGitHub()
 void GitHubService::cancelDashboardRequests()
 {
     ++m_dashboardGeneration;
-    for (auto& reply : m_dashboardReplies) if (reply) reply->abort();
-    m_dashboardReplies.clear();
+    clearPullRequestDetails();
+    QVector<QPointer<QNetworkReply>> replies;
+    replies.swap(m_dashboardReplies);
+    for (const auto& reply : replies) if (reply) reply->abort();
+}
+
+void GitHubService::clearPullRequestDetails()
+{
+    ++m_pullRequestGeneration;
+    m_pullRequestSelection.reset();
+    QVector<QPointer<QNetworkReply>> replies;
+    replies.swap(m_pullRequestReplies);
+    for (const auto& reply : replies) if (reply) reply->abort();
 }
 
 void GitHubService::cancelMonitoringRequests()
 {
     ++m_monitorGeneration;
-    for (auto& reply : m_monitorReplies) if (reply) reply->abort();
-    m_monitorReplies.clear();
+    QVector<QPointer<QNetworkReply>> replies;
+    replies.swap(m_monitorReplies);
+    for (const auto& reply : replies) if (reply) reply->abort();
 }
 
 void GitHubService::loadPullRequests(const GitHubRepository& repository, QString state, int page)
@@ -842,15 +932,19 @@ void GitHubService::loadPullRequests(const GitHubRepository& repository, QString
 
 void GitHubService::loadPullRequestDetails(const GitHubRepository& repository, int number)
 {
+    if (m_pullRequestSelection && m_pullRequestSelection->repository == repository
+        && m_pullRequestSelection->number == number) return;
+    clearPullRequestDetails();
     const QString root = repoPath(repository);
     if (root.isEmpty() || number < 1) {
         emit pullRequestDetailsLoaded({}, tr("The selected Pull Request is invalid."));
         return;
     }
-    const quint64 generation = m_dashboardGeneration;
-    requestApi(root + QStringLiteral("/pulls/%1").arg(number),
-        [this, generation, repository, root](QJsonDocument document, QString error, int status, QByteArray) {
-            if (generation != m_dashboardGeneration) return;
+    m_pullRequestSelection = std::make_unique<PullRequestSelection>();
+    m_pullRequestSelection->repository = repository;
+    m_pullRequestSelection->number = number;
+    requestPullRequestApi(root + QStringLiteral("/pulls/%1").arg(number),
+        [this, number](QJsonDocument document, QString error, int status, QByteArray) {
             if (!error.isEmpty() || status != 200 || !document.isObject()) {
                 emit pullRequestDetailsLoaded({}, error.isEmpty()
                     ? tr("GitHub returned invalid Pull Request details.") : error);
@@ -860,8 +954,7 @@ void GitHubService::loadPullRequestDetails(const GitHubRepository& repository, i
             const auto head = object.value(QStringLiteral("head")).toObject();
             const auto base = object.value(QStringLiteral("base")).toObject();
             const auto user = object.value(QStringLiteral("user")).toObject();
-            auto details = std::make_shared<GitHubPullRequestDetails>();
-            auto& pr = details->pullRequest;
+            GitHubPullRequest pr;
             pr.number = object.value(QStringLiteral("number")).toInt();
             pr.title = boundedText(object.value(QStringLiteral("title")), 4096);
             pr.author = boundedText(user.value(QStringLiteral("login")), 100);
@@ -880,150 +973,168 @@ void GitHubService::loadPullRequestDetails(const GitHubRepository& repository, i
             pr.additions = object.value(QStringLiteral("additions")).toInt();
             pr.deletions = object.value(QStringLiteral("deletions")).toInt();
             pr.changedFiles = object.value(QStringLiteral("changed_files")).toInt();
-            if (!validGitHubWebUrl(pr.htmlUrl) || pr.number <= 0) {
+            if (!validGitHubWebUrl(pr.htmlUrl) || pr.number != number) {
                 emit pullRequestDetailsLoaded({}, tr("GitHub returned invalid Pull Request data."));
                 return;
             }
-            QStringList paths{root + QStringLiteral("/pulls/%1/files?per_page=100&page=1").arg(pr.number),
-                              root + QStringLiteral("/pulls/%1/reviews?per_page=100&page=1").arg(pr.number),
-                              root + QStringLiteral("/issues/%1/comments?per_page=100&page=1").arg(pr.number)};
-            const bool shaValid = QRegularExpression(QStringLiteral("^[A-Fa-f0-9]{40,64}$")).match(pr.headSha).hasMatch();
-            if (shaValid) {
-                paths << root + QStringLiteral("/commits/%1/check-runs?per_page=100").arg(pr.headSha);
-                paths << root + QStringLiteral("/actions/runs?head_sha=%1&per_page=100").arg(pr.headSha);
-            }
-            auto remaining = std::make_shared<int>(5);
-            auto finishOne = [this, details, remaining, generation](QString errorText) {
-                if (!errorText.isEmpty()) details->partialErrors.push_back(std::move(errorText));
-                --*remaining;
-                if (*remaining == 0 && generation == m_dashboardGeneration)
-                    emit pullRequestDetailsLoaded(std::move(*details), {});
-            };
-            requestApi(paths.at(0), [details, finishOne](QJsonDocument data, QString errorText, int code, QByteArray) mutable {
-                if (errorText.isEmpty() && code == 200 && data.isArray()) {
-                    const auto array = data.array();
-                    for (const auto& value : array) {
-                        if (!value.isObject()) continue;
-                        const auto object = value.toObject();
-                        GitHubPullRequestFile file;
-                        file.path = boundedText(object.value(QStringLiteral("filename")), 2048);
-                        file.status = boundedText(object.value(QStringLiteral("status")), 64);
-                        file.additions = object.value(QStringLiteral("additions")).toInt();
-                        file.deletions = object.value(QStringLiteral("deletions")).toInt();
-                        file.patch = boundedText(object.value(QStringLiteral("patch")), 128 * 1024);
-                        file.patchUnavailable = !object.value(QStringLiteral("patch")).isString();
-                        if (!file.path.isEmpty()) details->files.push_back(std::move(file));
-                    }
-                } else if (errorText.isEmpty()) errorText = QObject::tr("Changed files were not available.");
-                finishOne(std::move(errorText));
+            m_pullRequestSelection->pullRequest = pr;
+            emit pullRequestDetailsLoaded(std::move(pr), {});
+        });
+}
+
+void GitHubService::loadPullRequestSection(GitHubPullRequestSection section)
+{
+    if (!m_pullRequestSelection || !m_pullRequestSelection->pullRequest
+        || m_pullRequestSelection->requestedSections.contains(section)) return;
+    auto& selection = *m_pullRequestSelection;
+    selection.requestedSections.insert(section);
+    const QString root = repoPath(selection.repository);
+    const int number = selection.number;
+    const QString sha = selection.pullRequest->headSha;
+    const auto generation = m_pullRequestGeneration;
+    using Section = GitHubPullRequestSection;
+    auto result = std::make_shared<GitHubPullRequestSectionData>();
+    auto remaining = std::make_shared<int>(section == Section::Files ? 1 : 2);
+    const auto finish = [this, generation, number, section, result, remaining](QString error) {
+        if (generation != m_pullRequestGeneration) return;
+        if (!error.isEmpty()) result->partialErrors.append(std::move(error));
+        if (--*remaining == 0) emit pullRequestSectionLoaded(number, section, std::move(*result));
+    };
+    // Each endpoint contributes its own result and error to the active tab.
+    const auto load = [this, generation, result, finish](QString path, QString fallback, bool array, auto parse) {
+        if (generation != m_pullRequestGeneration) return;
+        requestPullRequestApi(std::move(path), [result, finish, fallback = std::move(fallback), array, parse]
+            (QJsonDocument document, QString error, int status, QByteArray) {
+                if (error.isEmpty() && status == 200 && (array ? document.isArray() : document.isObject())) {
+                    if (!parse(document, *result)) error = fallback;
+                } else if (error.isEmpty()) {
+                    error = fallback;
+                }
+                finish(std::move(error));
             });
-            requestApi(paths.at(1), [details, finishOne](QJsonDocument data, QString errorText, int code, QByteArray) mutable {
-                if (errorText.isEmpty() && code == 200 && data.isArray()) {
-                    for (const auto& value : data.array()) {
-                        if (!value.isObject()) continue;
-                        const auto object = value.toObject();
-                        GitHubReview review;
-                        review.reviewer = boundedText(object.value(QStringLiteral("user")).toObject().value(QStringLiteral("login")), 100);
-                        review.state = boundedText(object.value(QStringLiteral("state")), 64);
-                        review.body = boundedText(object.value(QStringLiteral("body")), 64 * 1024);
-                        review.submittedAtUtc = dateValue(object.value(QStringLiteral("submitted_at")));
-                        details->reviews.push_back(std::move(review));
-                    }
-                } else if (errorText.isEmpty()) errorText = QObject::tr("Review information was not available.");
-                finishOne(std::move(errorText));
-            });
-            requestApi(paths.at(2), [details, finishOne](QJsonDocument data, QString errorText, int code, QByteArray) mutable {
-                if (errorText.isEmpty() && code == 200 && data.isArray()) {
-                    for (const auto& value : data.array()) {
-                        if (!value.isObject()) continue;
-                        const auto object = value.toObject();
-                        GitHubDiscussionComment comment;
-                        comment.author = boundedText(object.value(QStringLiteral("user")).toObject().value(QStringLiteral("login")), 100);
-                        comment.body = boundedText(object.value(QStringLiteral("body")), 64 * 1024);
-                        comment.createdAtUtc = dateValue(object.value(QStringLiteral("created_at")));
-                        details->comments.push_back(std::move(comment));
-                    }
-                } else if (errorText.isEmpty()) errorText = QObject::tr("Discussion comments were not available.");
-                finishOne(std::move(errorText));
-            });
-            if (shaValid) {
-                requestApi(paths.at(3), [details, finishOne](QJsonDocument data, QString errorText, int code, QByteArray) mutable {
-                    if (errorText.isEmpty() && code == 200 && data.isObject()) {
-                        for (const auto& value : data.object().value(QStringLiteral("check_runs")).toArray()) {
-                            if (!value.isObject()) continue;
-                            const auto object = value.toObject();
-                            GitHubCheckRun check;
-                            check.name = boundedText(object.value(QStringLiteral("name")), 256);
-                            check.status = boundedText(object.value(QStringLiteral("status")), 64);
-                            check.conclusion = boundedText(object.value(QStringLiteral("conclusion")), 64);
-                            check.headSha = boundedText(object.value(QStringLiteral("head_sha")), 64);
-                            check.htmlUrl = boundedText(object.value(QStringLiteral("html_url")), 2048);
-                            check.startedAtUtc = dateValue(object.value(QStringLiteral("started_at")));
-                            check.completedAtUtc = dateValue(object.value(QStringLiteral("completed_at")));
-                            details->checks.push_back(std::move(check));
-                        }
-                    } else if (errorText.isEmpty()) errorText = QObject::tr("Check runs were not available.");
-                    finishOne(std::move(errorText));
-                });
-                requestApi(paths.at(4), [this, details, finishOne, repository, remaining](QJsonDocument data, QString errorText, int code, QByteArray) mutable {
-                    QVector<qint64> failedRunIds;
-                    if (errorText.isEmpty() && code == 200 && data.isObject()) {
-                        const auto runs = data.object().value(QStringLiteral("workflow_runs")).toArray();
-                        for (const auto& value : runs) {
-                            if (!value.isObject()) continue;
-                            const auto object = value.toObject();
-                            GitHubWorkflowRun run;
-                            run.id = object.value(QStringLiteral("id")).toVariant().toLongLong();
-                            run.name = boundedText(object.value(QStringLiteral("name")), 256);
-                            run.status = boundedText(object.value(QStringLiteral("status")), 64);
-                            run.conclusion = boundedText(object.value(QStringLiteral("conclusion")), 64);
-                            run.headSha = boundedText(object.value(QStringLiteral("head_sha")), 64);
-                            run.htmlUrl = boundedText(object.value(QStringLiteral("html_url")), 2048);
-                            run.startedAtUtc = dateValue(object.value(QStringLiteral("run_started_at")));
-                            if (!run.startedAtUtc.isValid()) run.startedAtUtc = dateValue(object.value(QStringLiteral("created_at")));
-                            run.completedAtUtc = dateValue(object.value(QStringLiteral("updated_at")));
-                            details->workflowRuns.push_back(run);
-                            const qint64 id = run.id;
-                            if (id > 0 && run.conclusion == QStringLiteral("failure") && failedRunIds.size() < 5)
-                                failedRunIds.push_back(id);
-                        }
-                        *remaining += static_cast<int>(failedRunIds.size());
-                        for (const qint64 id : failedRunIds) {
-                            const QString jobsPath = repoPath(repository)
-                                + QStringLiteral("/actions/runs/%1/jobs?per_page=100").arg(id);
-                            requestApi(jobsPath, [details, finishOne](QJsonDocument jobsData, QString jobsError,
-                                                                      int jobsCode, QByteArray) mutable {
-                                if (jobsError.isEmpty() && jobsCode == 200 && jobsData.isObject()) {
-                                    for (const auto& jobValue : jobsData.object().value(QStringLiteral("jobs")).toArray()) {
-                                        if (!jobValue.isObject()) continue;
-                                        const auto jobObject = jobValue.toObject();
-                                        GitHubWorkflowJob job;
-                                        job.id = jobObject.value(QStringLiteral("id")).toVariant().toLongLong();
-                                        job.name = boundedText(jobObject.value(QStringLiteral("name")), 256);
-                                        job.status = boundedText(jobObject.value(QStringLiteral("status")), 64);
-                                        job.conclusion = boundedText(jobObject.value(QStringLiteral("conclusion")), 64);
-                                        job.htmlUrl = boundedText(jobObject.value(QStringLiteral("html_url")), 2048);
-                                        job.startedAtUtc = dateValue(jobObject.value(QStringLiteral("started_at")));
-                                        job.completedAtUtc = dateValue(jobObject.value(QStringLiteral("completed_at")));
-                                        for (const auto& stepValue : jobObject.value(QStringLiteral("steps")).toArray()) {
-                                            if (!stepValue.isObject()) continue;
-                                            const auto step = stepValue.toObject();
-                                            if (step.value(QStringLiteral("conclusion")).toString() == QStringLiteral("failure"))
-                                                job.failedSteps.push_back(boundedText(step.value(QStringLiteral("name")), 256));
-                                        }
-                                        if (job.conclusion == QStringLiteral("failure")) details->failedJobs.push_back(std::move(job));
-                                    }
-                                } else if (jobsError.isEmpty()) jobsError = QObject::tr("Failed job information was not available.");
-                                finishOne(std::move(jobsError));
-                            });
-                        }
-                    } else if (errorText.isEmpty()) errorText = QObject::tr("GitHub Actions history was not available.");
-                    finishOne(std::move(errorText));
-                });
+    };
+
+    switch (section) {
+    case Section::Files:
+        load(root + QStringLiteral("/pulls/%1/files?per_page=100&page=1").arg(number),
+             tr("Changed files were not available."), true,
+             [](const QJsonDocument& document, GitHubPullRequestSectionData& data) {
+                 for (const auto& value : document.array()) {
+                     if (!value.isObject()) continue;
+                     const auto object = value.toObject();
+                     GitHubPullRequestFile file;
+                     file.path = boundedText(object.value(QStringLiteral("filename")), 2048);
+                     file.status = boundedText(object.value(QStringLiteral("status")), 64);
+                     file.additions = object.value(QStringLiteral("additions")).toInt();
+                     file.deletions = object.value(QStringLiteral("deletions")).toInt();
+                     file.patch = boundedText(object.value(QStringLiteral("patch")), 128 * 1024);
+                     file.patchUnavailable = !object.value(QStringLiteral("patch")).isString();
+                     if (!file.path.isEmpty()) data.files.push_back(std::move(file));
+                 }
+                 return true;
+             });
+        break;
+    case Section::Reviews:
+        load(root + QStringLiteral("/pulls/%1/reviews?per_page=100&page=1").arg(number),
+             tr("Review information was not available."), true,
+             [](const QJsonDocument& document, GitHubPullRequestSectionData& data) {
+                 data.reviewsAvailable = true;
+                 for (const auto& value : document.array()) {
+                     if (!value.isObject()) continue;
+                     const auto object = value.toObject();
+                     GitHubReview review;
+                     review.reviewer = boundedText(object.value(QStringLiteral("user")).toObject().value(QStringLiteral("login")), 100);
+                     review.state = boundedText(object.value(QStringLiteral("state")), 64);
+                     review.body = boundedText(object.value(QStringLiteral("body")), 64 * 1024);
+                     review.submittedAtUtc = dateValue(object.value(QStringLiteral("submitted_at")));
+                     data.reviews.push_back(std::move(review));
+                 }
+                 return true;
+             });
+        load(root + QStringLiteral("/issues/%1/comments?per_page=100&page=1").arg(number),
+             tr("Discussion comments were not available."), true,
+             [](const QJsonDocument& document, GitHubPullRequestSectionData& data) {
+                 for (const auto& value : document.array()) {
+                     if (!value.isObject()) continue;
+                     const auto object = value.toObject();
+                     GitHubDiscussionComment comment;
+                     comment.author = boundedText(object.value(QStringLiteral("user")).toObject().value(QStringLiteral("login")), 100);
+                     comment.body = boundedText(object.value(QStringLiteral("body")), 64 * 1024);
+                     comment.createdAtUtc = dateValue(object.value(QStringLiteral("created_at")));
+                     data.comments.push_back(std::move(comment));
+                 }
+                 return true;
+             });
+        break;
+    case Section::Checks: {
+        static const QRegularExpression shaPattern(QStringLiteral("^[A-Fa-f0-9]{40,64}$"));
+        if (!shaPattern.match(sha).hasMatch()) {
+            result->partialErrors.append(tr("The Pull Request head commit could not be verified."));
+            emit pullRequestSectionLoaded(number, section, std::move(*result));
+            return;
+        }
+        load(root + QStringLiteral("/commits/%1/check-runs?per_page=100").arg(sha),
+             tr("Check runs were not available."), false,
+             [](const QJsonDocument& document, GitHubPullRequestSectionData& data) {
+                 const auto runs = document.object().value(QStringLiteral("check_runs"));
+                 if (!runs.isArray()) return false;
+                 for (const auto& value : runs.toArray()) {
+                     if (!value.isObject()) continue;
+                     const auto object = value.toObject();
+                     GitHubCheckRun check;
+                     check.name = boundedText(object.value(QStringLiteral("name")), 256);
+                     check.status = boundedText(object.value(QStringLiteral("status")), 64);
+                     check.conclusion = boundedText(object.value(QStringLiteral("conclusion")), 64);
+                     check.headSha = boundedText(object.value(QStringLiteral("head_sha")), 64);
+                     check.htmlUrl = boundedText(object.value(QStringLiteral("html_url")), 2048);
+                     check.startedAtUtc = dateValue(object.value(QStringLiteral("started_at")));
+                     check.completedAtUtc = dateValue(object.value(QStringLiteral("completed_at")));
+                     data.checks.push_back(std::move(check));
+                 }
+                 return true;
+             });
+        load(root + QStringLiteral("/actions/runs?head_sha=%1&per_page=100").arg(sha),
+             tr("GitHub Actions runs were not available."), false,
+             [this, sha](const QJsonDocument& document, GitHubPullRequestSectionData& data) {
+                 const auto runs = document.object().value(QStringLiteral("workflow_runs"));
+                 if (!runs.isArray()) return false;
+                 for (const auto& value : runs.toArray()) {
+                     if (!value.isObject()) continue;
+                     auto run = parseWorkflowRun(value.toObject());
+                     if (run.id <= 0 || run.headSha.compare(sha, Qt::CaseInsensitive) != 0) continue;
+                     m_pullRequestSelection->workflowRunIds.insert(run.id);
+                     data.workflowRuns.push_back(std::move(run));
+                 }
+                 return true;
+             });
+        break;
+    }
+    }
+}
+
+void GitHubService::loadPullRequestRunJobs(qint64 runId)
+{
+    if (!m_pullRequestSelection || !m_pullRequestSelection->workflowRunIds.contains(runId)) return;
+    auto& selection = *m_pullRequestSelection;
+    const auto known = selection.runJobs.constFind(runId);
+    if (known != selection.runJobs.cend()) {
+        if (known->ready) emit pullRequestRunJobsLoaded(runId, known->jobs, known->error);
+        return;
+    }
+    selection.runJobs.insert(runId, {});
+    requestPullRequestApi(repoPath(selection.repository) + QStringLiteral("/actions/runs/%1/jobs?per_page=100").arg(runId),
+        [this, runId](QJsonDocument document, QString error, int status, QByteArray) {
+            PullRequestSelection::RunJobs result;
+            const auto jobs = document.object().value(QStringLiteral("jobs"));
+            if (error.isEmpty() && status == 200 && jobs.isArray()) {
+                result.jobs = parseWorkflowJobs(jobs.toArray());
+                result.jobs.removeIf([](const auto& job) { return job.conclusion != QStringLiteral("failure"); });
             } else {
-                finishOne(tr("The Pull Request head commit could not be verified; check runs were not loaded."));
-                finishOne(tr("The Pull Request head commit could not be verified; Actions runs were not loaded."));
+                result.error = error.isEmpty() ? tr("Failed job information was not available.") : std::move(error);
             }
+            result.ready = true;
+            m_pullRequestSelection->runJobs[runId] = result;
+            emit pullRequestRunJobsLoaded(runId, std::move(result.jobs), std::move(result.error));
         });
 }
 
@@ -1039,26 +1150,9 @@ void GitHubService::loadWorkflowRunJobs(const GitHubRepository& repository, qint
         [this, generation, runId](QJsonDocument document, QString error, int status, QByteArray) {
             if (generation != m_dashboardGeneration) return;
             QVector<GitHubWorkflowJob> jobs;
-            if (error.isEmpty() && status == 200 && document.isObject()) {
-                for (const auto& value : document.object().value(QStringLiteral("jobs")).toArray()) {
-                    if (!value.isObject()) continue;
-                    const auto object = value.toObject();
-                    GitHubWorkflowJob job;
-                    job.id = object.value(QStringLiteral("id")).toVariant().toLongLong();
-                    job.name = boundedText(object.value(QStringLiteral("name")), 256);
-                    job.status = boundedText(object.value(QStringLiteral("status")), 64);
-                    job.conclusion = boundedText(object.value(QStringLiteral("conclusion")), 64);
-                    job.htmlUrl = boundedText(object.value(QStringLiteral("html_url")), 2048);
-                    job.startedAtUtc = dateValue(object.value(QStringLiteral("started_at")));
-                    job.completedAtUtc = dateValue(object.value(QStringLiteral("completed_at")));
-                    for (const auto& stepValue : object.value(QStringLiteral("steps")).toArray()) {
-                        const auto step = stepValue.toObject();
-                        if (step.value(QStringLiteral("conclusion")).toString() == QStringLiteral("failure"))
-                            job.failedSteps.push_back(boundedText(step.value(QStringLiteral("name")), 256));
-                    }
-                    jobs.push_back(std::move(job));
-                }
-            } else if (error.isEmpty()) error = tr("GitHub returned an invalid workflow jobs response.");
+            if (error.isEmpty() && status == 200 && document.isObject())
+                jobs = parseWorkflowJobs(document.object().value(QStringLiteral("jobs")).toArray());
+            else if (error.isEmpty()) error = tr("GitHub returned an invalid workflow jobs response.");
             emit workflowRunJobsLoaded(runId, std::move(jobs), std::move(error));
         });
 }
@@ -1083,17 +1177,7 @@ void GitHubService::loadWorkflowHistory(const GitHubRepository& repository, int 
         QVector<GitHubWorkflowRun> runs;
         for (const auto& value : document.object().value(QStringLiteral("workflow_runs")).toArray()) {
             if (!value.isObject()) continue;
-            const auto object = value.toObject();
-            GitHubWorkflowRun run;
-            run.id = object.value(QStringLiteral("id")).toVariant().toLongLong();
-            run.name = boundedText(object.value(QStringLiteral("name")), 256);
-            run.status = boundedText(object.value(QStringLiteral("status")), 64);
-            run.conclusion = boundedText(object.value(QStringLiteral("conclusion")), 64);
-            run.headSha = boundedText(object.value(QStringLiteral("head_sha")), 64);
-            run.htmlUrl = boundedText(object.value(QStringLiteral("html_url")), 2048);
-            run.startedAtUtc = dateValue(object.value(QStringLiteral("run_started_at")));
-            if (!run.startedAtUtc.isValid()) run.startedAtUtc = dateValue(object.value(QStringLiteral("created_at")));
-            run.completedAtUtc = dateValue(object.value(QStringLiteral("updated_at")));
+            auto run = parseWorkflowRun(value.toObject());
             if (run.id > 0 && validGitHubWebUrl(run.htmlUrl)) runs.push_back(std::move(run));
         }
         emit workflowHistoryLoaded(std::move(runs), link.contains("rel=\"next\""), page, {});
@@ -1102,15 +1186,34 @@ void GitHubService::loadWorkflowHistory(const GitHubRepository& repository, int 
 
 void GitHubService::loadWorkflowJobLogs(const GitHubRepository& repository, qint64 jobId)
 {
+    loadJobLogs(repository, jobId, false);
+}
+
+void GitHubService::loadPullRequestJobLogs(qint64 jobId)
+{
+    if (m_pullRequestSelection)
+        loadJobLogs(m_pullRequestSelection->repository, jobId, true);
+}
+
+void GitHubService::loadJobLogs(const GitHubRepository& repository, qint64 jobId, bool pullRequestRequest)
+{
+    const auto complete = [this, jobId, pullRequestRequest](QString text, bool truncated, QString error) {
+        if (pullRequestRequest) emit pullRequestJobLogsLoaded(jobId, std::move(text), truncated, std::move(error));
+        else emit workflowJobLogsLoaded(jobId, std::move(text), truncated, std::move(error));
+    };
     const QString root = repoPath(repository);
     if (root.isEmpty() || jobId <= 0) {
-        emit workflowJobLogsLoaded(jobId, {}, false, tr("The selected workflow job is invalid."));
+        complete({}, false, tr("The selected workflow job is invalid."));
         return;
     }
-    const quint64 generation = m_dashboardGeneration;
-    ensureValidToken([this, root, jobId, generation](bool ok, QString error) {
-        if (generation != m_dashboardGeneration) return;
-        if (!ok) { emit workflowJobLogsLoaded(jobId, {}, false, error); return; }
+    const quint64 generation = pullRequestRequest ? m_pullRequestGeneration : m_dashboardGeneration;
+    const auto current = [this, generation, pullRequestRequest] {
+        return generation == (pullRequestRequest ? m_pullRequestGeneration : m_dashboardGeneration);
+    };
+    auto* replies = pullRequestRequest ? &m_pullRequestReplies : &m_dashboardReplies;
+    ensureValidToken([this, root, jobId, replies, current, complete](bool ok, QString error) {
+        if (!current()) return;
+        if (!ok) { complete({}, false, std::move(error)); return; }
         QNetworkRequest request(QUrl(QString::fromLatin1(ApiRoot)
             + root + QStringLiteral("/actions/jobs/%1/logs").arg(jobId)));
         request.setRawHeader("Accept", "application/vnd.github+json");
@@ -1119,7 +1222,7 @@ void GitHubService::loadWorkflowJobLogs(const GitHubRepository& repository, qint
         request.setTransferTimeout(RequestTimeoutMs);
         request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
         auto* reply = m_network->get(request);
-        m_dashboardReplies.push_back(reply);
+        replies->push_back(reply);
         auto body = std::make_shared<QByteArray>();
         auto oversized = std::make_shared<bool>(false);
         connect(reply, &QIODevice::readyRead, this, [reply, body, oversized] {
@@ -1131,23 +1234,21 @@ void GitHubService::loadWorkflowJobLogs(const GitHubRepository& repository, qint
             }
         });
         connect(reply, &QNetworkReply::finished, this,
-            [this, reply, body, oversized, generation, jobId]( ) {
+            [this, reply, body, oversized, replies, current, complete] {
                 const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
                 QUrl location = reply->attribute(QNetworkRequest::RedirectionTargetAttribute).toUrl();
                 if (location.isEmpty()) location = QUrl::fromEncoded(reply->rawHeader("Location"), QUrl::StrictMode);
                 if (!location.isEmpty()) location = reply->url().resolved(location);
-                for (auto it = m_dashboardReplies.begin(); it != m_dashboardReplies.end();) {
-                    if (!*it || *it == reply) it = m_dashboardReplies.erase(it); else ++it;
-                }
+                replies->removeAll(reply);
                 const bool transportError = reply->error() != QNetworkReply::NoError;
                 reply->deleteLater();
-                if (generation != m_dashboardGeneration) return;
+                if (!current()) return;
                 if (*oversized || (transportError && status == 0)) {
-                    emit workflowJobLogsLoaded(jobId, {}, false, tr("DevHub could not safely retrieve the job log."));
+                    complete({}, false, tr("DevHub could not safely retrieve the job log."));
                     return;
                 }
                 if (status != 302 || !trustedLogDownloadUrl(location)) {
-                    emit workflowJobLogsLoaded(jobId, {}, false,
+                    complete({}, false,
                         status == 403 || status == 404
                             ? tr("GitHub denied access to this job log. Check the App's Actions read permission.")
                             : tr("GitHub did not return a trusted job log download."));
@@ -1158,7 +1259,7 @@ void GitHubService::loadWorkflowJobLogs(const GitHubRepository& repository, qint
                 downloadRequest.setTransferTimeout(RequestTimeoutMs);
                 downloadRequest.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
                 auto* download = m_network->get(downloadRequest);
-                m_dashboardReplies.push_back(download);
+                replies->push_back(download);
                 auto log = std::make_shared<QByteArray>();
                 auto truncated = std::make_shared<bool>(false);
                 connect(download, &QIODevice::readyRead, this, [download, log, truncated] {
@@ -1171,16 +1272,14 @@ void GitHubService::loadWorkflowJobLogs(const GitHubRepository& repository, qint
                     }
                 });
                 connect(download, &QNetworkReply::finished, this,
-                    [this, download, log, truncated, generation, jobId] {
+                    [download, log, truncated, replies, current, complete] {
                         const int downloadStatus = download->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
                         const bool failed = download->error() != QNetworkReply::NoError && !*truncated;
-                        for (auto it = m_dashboardReplies.begin(); it != m_dashboardReplies.end();) {
-                            if (!*it || *it == download) it = m_dashboardReplies.erase(it); else ++it;
-                        }
+                        replies->removeAll(download);
                         download->deleteLater();
-                        if (generation != m_dashboardGeneration) return;
+                        if (!current()) return;
                         if ((failed || (downloadStatus != 200 && !*truncated)) || log->isEmpty()) {
-                            emit workflowJobLogsLoaded(jobId, {}, false, tr("The job log could not be downloaded."));
+                            complete({}, false, tr("The job log could not be downloaded."));
                             return;
                         }
                         QString text = QString::fromUtf8(*log);
@@ -1189,7 +1288,7 @@ void GitHubService::loadWorkflowJobLogs(const GitHubRepository& repository, qint
                             text.truncate(displayLimit);
                             *truncated = true;
                         }
-                        emit workflowJobLogsLoaded(jobId, std::move(text), *truncated, {});
+                        complete(std::move(text), *truncated, {});
                     });
             });
     });
@@ -1243,17 +1342,7 @@ void GitHubService::loadMonitorSnapshot(const GitHubRepository& repository)
             if (error.isEmpty() && status == 200 && document.isObject()) {
                 for (const auto& value : document.object().value(QStringLiteral("workflow_runs")).toArray()) {
                     if (!value.isObject()) continue;
-                    const auto object = value.toObject();
-                    GitHubWorkflowRun run;
-                    run.id = object.value(QStringLiteral("id")).toVariant().toLongLong();
-                    run.name = boundedText(object.value(QStringLiteral("name")), 256);
-                    run.status = boundedText(object.value(QStringLiteral("status")), 64);
-                    run.conclusion = boundedText(object.value(QStringLiteral("conclusion")), 64);
-                    run.headSha = boundedText(object.value(QStringLiteral("head_sha")), 64);
-                    run.htmlUrl = boundedText(object.value(QStringLiteral("html_url")), 2048);
-                    run.startedAtUtc = dateValue(object.value(QStringLiteral("run_started_at")));
-                    if (!run.startedAtUtc.isValid()) run.startedAtUtc = dateValue(object.value(QStringLiteral("created_at")));
-                    run.completedAtUtc = dateValue(object.value(QStringLiteral("updated_at")));
+                    auto run = parseWorkflowRun(value.toObject());
                     if (run.id > 0 && validGitHubWebUrl(run.htmlUrl)) snapshot->workflowRuns.push_back(std::move(run));
                 }
             } else if (error.isEmpty()) error = QObject::tr("GitHub returned an invalid Actions monitoring response.");

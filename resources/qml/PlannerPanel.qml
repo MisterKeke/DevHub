@@ -41,6 +41,7 @@ Rectangle {
     property var selectedGitCommitShas: []
     property var noteCandidates: []
     property string editorTaskId: ""
+    property var editorTaskRevision
     property string knownWorkspaceId: ""
     property bool editorDirty: false
     property string selectedDependencyId: ""
@@ -291,6 +292,7 @@ Rectangle {
         if (!data || Object.keys(data).length === 0) return
         detail = data
         editorTaskId = data.taskId || ""
+        editorTaskRevision = data.revision
         titleField.text = data.title || ""
         descriptionField.text = data.description || ""
         priorityBox.currentIndex = Math.max(0, ["low", "medium", "high"].indexOf(data.priority || "medium"))
@@ -508,6 +510,7 @@ Rectangle {
             blockedReason: blockedField.text, tags: tagsField.text, subtasks: subtasks,
             dependencyIds: selectedDependencyIds
         }
+        if (editorTaskId) values.revision = editorTaskRevision
         if (plannerController.saveTask(values)) { editorDirty = false; editor.close() }
         else editorMessage.text = plannerController.error || qsTr("Review the task details and try again.")
     }

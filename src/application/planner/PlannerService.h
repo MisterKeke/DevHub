@@ -19,6 +19,8 @@ class PlannerService final
 
     [[nodiscard]] shared::common::Result<domain::planner::PlannerTask>
     createTask(QString workspaceId, domain::planner::PlannerTask task);
+    [[nodiscard]] shared::common::Result<PlannerTask>
+    saveTask(QString workspaceId, PlannerTask task, std::optional<qint64> expectedRevision);
     [[nodiscard]] shared::common::Result<domain::planner::PlannerTask>
     importTask(QString workspaceId, domain::planner::PlannerTask task, bool allowAdditionalCopy = false);
     [[nodiscard]] shared::common::Result<QHash<QString, int>>

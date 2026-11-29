@@ -8,13 +8,17 @@
 #include <QObject>
 #include <QTimer>
 
+#include <functional>
+#include <memory>
+
 namespace devhub::infrastructure::logs {
 
 class FileLogReader final : public QObject
 {
     Q_OBJECT
 public:
-    explicit FileLogReader(QObject* parent = nullptr);
+    explicit FileLogReader(QObject* parent = nullptr,
+                           std::function<FileIdentity(const QFile&)> openFileIdentity = identifyOpenFile);
     void start(QString path);
     void stop();
     [[nodiscard]] QString path() const { return m_path; }
@@ -28,13 +32,14 @@ signals:
 
 private:
     void poll();
-    void openCurrentFile(bool fromBeginning);
+    [[nodiscard]] bool openCurrentFile();
     void consume(const QByteArray& bytes);
     void emitCompleteLines();
     void updateWatcher();
 
     QString m_path;
-    QFile m_file;
+    std::unique_ptr<QFile> m_file;
+    std::function<FileIdentity(const QFile&)> m_openFileIdentity;
     QFileSystemWatcher m_watcher;
     QTimer m_pollTimer;
     application::logs::LogDecoder m_decoder;
@@ -42,6 +47,8 @@ private:
     QString m_partialLine;
     qint64 m_offset = 0;
     bool m_discardFirstLine = false;
+    bool m_initialTail = true;
+    bool m_waitingForIdentity = false;
     bool m_missing = false;
 };
 

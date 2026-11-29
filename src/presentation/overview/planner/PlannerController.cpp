@@ -1182,89 +1182,26 @@ bool PlannerController::saveTask(const QVariantMap& values)
     draft = domain::planner::PlannerRules::withCompletion(std::move(draft), values.value(QStringLiteral("completed")).toBool());
     if (!draft.completed && draft.status == PlannerStatus::Done) draft = domain::planner::PlannerRules::withCompletion(std::move(draft), false);
     draft.tags = tagsFrom(values.value(QStringLiteral("tags")));
-    const QVariantList subtaskDrafts = values.value(QStringLiteral("subtasks")).toList();
-    if (!existing) {
-        for (int i = 0; i < subtaskDrafts.size(); ++i) {
-            const auto row = subtaskDrafts.at(i).toMap();
-            if (!row.value(QStringLiteral("title")).toString().trimmed().isEmpty())
-                draft.subtasks.append({{}, {}, row.value(QStringLiteral("title")).toString().trimmed(), row.value(QStringLiteral("completed")).toBool(), i});
-        }
-        draft.dependencyIds.clear();
-        auto created = m_service.createTask(m_workspaceId, draft);
-        if (!created) { setFailure(errorText(created)); return false; }
-        PlannerTask saved = std::move(created).value();
-        if (draft.status != PlannerStatus::Todo) {
-            auto moved = m_service.moveTask(m_workspaceId, saved.id, saved.revision, draft.status);
-            if (!moved) { setFailure(errorText(moved)); reloadAfterMutation(); return false; }
-            saved = std::move(moved).value();
-        }
-        for (const auto& depValue : stringsFrom(values.value(QStringLiteral("dependencyIds")))) {
-            auto linked = m_service.addDependency(m_workspaceId, saved.id, depValue, saved.revision);
-            if (!linked) { setFailure(errorText(linked)); reloadAfterMutation(); return false; }
-            ++saved.revision;
-        }
-    } else {
-        const auto oldTags = existing->tags;
-        const auto oldSubtasks = existing->subtasks;
-        const auto oldDependencies = existing->dependencyIds;
-        const qint64 expected = existing->revision;
-        auto updated = m_service.updateTask(draft, expected);
-        if (!updated) { setFailure(errorText(updated)); reloadAfterMutation(); return false; }
-        PlannerTask saved = std::move(updated).value();
-        qint64 revision = saved.revision;
-        if (oldTags != draft.tags) {
-            auto changed = m_service.setTags(m_workspaceId, saved.id, draft.tags, revision);
-            if (!changed) { setFailure(errorText(changed)); reloadAfterMutation(); return false; }
-            ++revision;
-        }
-        QHash<QString, domain::planner::PlannerSubtask> oldById;
-        for (const auto& item : oldSubtasks) oldById.insert(item.id, item);
-        QStringList desiredIds;
-        for (int i = 0; i < subtaskDrafts.size(); ++i) {
-            const auto row = subtaskDrafts.at(i).toMap();
-            const QString title = row.value(QStringLiteral("title")).toString().trimmed();
-            if (title.isEmpty()) continue;
-            const QString subtaskId = row.value(QStringLiteral("id")).toString();
-            if (oldById.contains(subtaskId)) {
-                auto item = oldById.take(subtaskId);
-                item.title = title; item.completed = row.value(QStringLiteral("completed")).toBool(); item.position = i;
-                desiredIds.append(item.id);
-                const auto old = std::find_if(oldSubtasks.cbegin(), oldSubtasks.cend(), [&subtaskId](const auto& value) { return value.id == subtaskId; });
-                if (old != oldSubtasks.cend() && (old->title != item.title || old->completed != item.completed || old->position != item.position)) {
-                    auto result = m_service.updateSubtask(m_workspaceId, saved.id, item, revision);
-                    if (!result) { setFailure(errorText(result)); reloadAfterMutation(); return false; }
-                    ++revision;
-                }
-            } else {
-                auto result = m_service.addSubtask(m_workspaceId, saved.id, title, i, revision);
-                if (!result) { setFailure(errorText(result)); reloadAfterMutation(); return false; }
-                desiredIds.append(result.value().id); ++revision;
-            }
-        }
-        for (auto it = oldById.cbegin(); it != oldById.cend(); ++it) {
-            auto result = m_service.removeSubtask(m_workspaceId, saved.id, it.key(), revision);
-            if (!result) { setFailure(errorText(result)); reloadAfterMutation(); return false; }
-            ++revision;
-        }
-        QStringList oldOrder; for (const auto& item : oldSubtasks) if (!oldById.contains(item.id)) oldOrder.append(item.id);
-        if (oldOrder != desiredIds && desiredIds.size() > 1) {
-            auto result = m_service.reorderSubtasks(m_workspaceId, saved.id, desiredIds, revision);
-            if (!result) { setFailure(errorText(result)); reloadAfterMutation(); return false; }
-            ++revision;
-        }
-        const QStringList dependencies = stringsFrom(values.value(QStringLiteral("dependencyIds")));
-        for (const auto& old : oldDependencies) if (!dependencies.contains(old)) {
-            auto result = m_service.removeDependency(m_workspaceId, saved.id, old, revision);
-            if (!result) { setFailure(errorText(result)); reloadAfterMutation(); return false; }
-            ++revision;
-        }
-        for (const auto& next : dependencies) if (!oldDependencies.contains(next)) {
-            auto result = m_service.addDependency(m_workspaceId, saved.id, next, revision);
-            if (!result) { setFailure(errorText(result)); reloadAfterMutation(); return false; }
-            ++revision;
-        }
+    draft.subtasks.clear();
+    for (const auto& value : values.value(QStringLiteral("subtasks")).toList()) {
+        const auto row = value.toMap();
+        const QString title = row.value(QStringLiteral("title")).toString().trimmed();
+        if (title.isEmpty()) continue;
+        domain::planner::PlannerSubtask subtask;
+        subtask.id = row.value(QStringLiteral("id")).toString();
+        subtask.title = title;
+        subtask.completed = row.value(QStringLiteral("completed")).toBool();
+        draft.subtasks.append(std::move(subtask));
     }
-    m_error.clear(); reloadAfterMutation(); return true;
+    draft.dependencyIds = stringsFrom(values.value(QStringLiteral("dependencyIds")));
+    const auto expectedRevision = existing
+        ? std::optional<qint64>{values.value(QStringLiteral("revision"), existing->revision).toLongLong()}
+        : std::nullopt;
+    const auto saved = m_service.saveTask(m_workspaceId, std::move(draft), expectedRevision);
+    if (!saved) { setFailure(errorText(saved)); return false; }
+    reloadAfterMutation();
+    emit activityChanged(saved.value().id);
+    return true;
 }
 
 bool PlannerController::removeTask(const QString& id)

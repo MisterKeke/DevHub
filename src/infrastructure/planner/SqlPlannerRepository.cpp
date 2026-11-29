@@ -146,6 +146,31 @@ QVariant optionalMinutes(const std::optional<qint64> &minutes)
     return minutes ? QVariant(*minutes) : QVariant();
 }
 
+template <typename T, typename Write>
+Result<T> inTransaction(QSqlDatabase database, Write write)
+{
+    database::SqlTransactionGuard transaction(database);
+    if (!transaction.active())
+        return Result<T>::failure(*transaction.error());
+    auto result = write();
+    if (!result) return result;
+    const auto committed = transaction.commit();
+    if (!committed) return Result<T>::failure(committed.error());
+    return result;
+}
+
+template <typename Write>
+Result<void> mutateTaskRelation(QSqlDatabase database, const domain::account::AccountId& accountId,
+                                const QString& workspaceId, const QString& taskId,
+                                qint64 expectedRevision, const QString& operation, Write write)
+{
+    return inTransaction<void>(database, [&] {
+        auto advanced = advanceTaskRevision(database, accountId, workspaceId, taskId,
+                                            expectedRevision, operation);
+        return advanced ? write() : advanced;
+    });
+}
+
 } // namespace
 
 SqlPlannerRepository::SqlPlannerRepository(database::InternalDatabaseManager &database,
@@ -161,7 +186,78 @@ bool SqlPlannerRepository::onOwnerThread() const
 
 Result<PlannerTask> SqlPlannerRepository::createTask(PlannerTask task)
 {
-    return createTaskImpl(std::move(task), false);
+    return createTaskImpl(task, false);
+}
+
+Result<PlannerTask> SqlPlannerRepository::saveTask(PlannerTask task,
+                                                  std::optional<qint64> expectedRevision)
+{
+    const auto operation = QStringLiteral("save Planner task");
+    if (!onOwnerThread()) return threadFailure<PlannerTask>(operation);
+    QStringList subtaskIds;
+    for (const auto& subtask : task.subtasks) subtaskIds.append(subtask.id);
+    if (!uniqueIds(subtaskIds)) return missing<PlannerTask>(operation);
+
+    return inTransaction<PlannerTask>(m_database.database(), [&]() -> Result<PlannerTask> {
+        PlannerTask previous;
+        const auto& workspaceId = task.workspaceId;
+        const auto& taskId = task.id;
+        if (expectedRevision) {
+            auto loaded = getTask(workspaceId, taskId);
+            if (!loaded) return loaded;
+            previous = std::move(loaded).value();
+            if (previous.revision != *expectedRevision) return conflict<PlannerTask>(operation);
+            task.boardPosition = previous.boardPosition;
+            const auto written = writeTaskFields(task, *expectedRevision);
+            if (!written) return Result<PlannerTask>::failure(written.error());
+
+            if (previous.tags != task.tags) {
+                const auto tags = writeTags(workspaceId, taskId, task.tags);
+                if (!tags) return Result<PlannerTask>::failure(tags.error());
+            }
+            QHash<QString, PlannerSubtask> oldSubtasks;
+            for (const auto& subtask : previous.subtasks) oldSubtasks.insert(subtask.id, subtask);
+            for (const auto& subtask : task.subtasks) {
+                const auto old = oldSubtasks.take(subtask.id);
+                if (old.id.isEmpty()) {
+                    const auto added = insertSubtask(workspaceId, taskId, subtask);
+                    if (!added) return Result<PlannerTask>::failure(added.error());
+                } else if (old.title != subtask.title || old.completed != subtask.completed
+                           || old.position != subtask.position) {
+                    const auto updated = writeSubtask(workspaceId, taskId, subtask);
+                    if (!updated) return Result<PlannerTask>::failure(updated.error());
+                }
+            }
+            for (const auto& subtask : previous.subtasks) {
+                if (!oldSubtasks.contains(subtask.id)) continue;
+                const auto removed = deleteSubtask(workspaceId, taskId, subtask.id);
+                if (!removed) return Result<PlannerTask>::failure(removed.error());
+            }
+        } else {
+            // Keep the existing creation and status activity for tasks that start outside Todo.
+            const auto initial = domain::planner::PlannerRules::withStatus(task, PlannerStatus::Todo);
+            const auto inserted = insertTask(initial, false);
+            if (!inserted) return Result<PlannerTask>::failure(inserted.error());
+            if (task.status != initial.status) {
+                const auto written = writeTaskFields(task, initial.revision);
+                if (!written) return Result<PlannerTask>::failure(written.error());
+            }
+        }
+
+        const auto valid = validateDependencies(workspaceId, taskId, task.dependencyIds);
+        if (!valid) return Result<PlannerTask>::failure(valid.error());
+        for (const auto& id : previous.dependencyIds) {
+            if (task.dependencyIds.contains(id)) continue;
+            const auto removed = deleteDependency(workspaceId, taskId, id);
+            if (!removed) return Result<PlannerTask>::failure(removed.error());
+        }
+        for (const auto& id : task.dependencyIds) {
+            if (previous.dependencyIds.contains(id)) continue;
+            const auto added = insertDependency(workspaceId, taskId, id);
+            if (!added) return Result<PlannerTask>::failure(added.error());
+        }
+        return getTask(workspaceId, taskId);
+    });
 }
 
 Result<PlannerTask> SqlPlannerRepository::createImportedTask(PlannerTask task,
@@ -173,7 +269,7 @@ Result<PlannerTask> SqlPlannerRepository::createImportedTask(PlannerTask task,
             QStringLiteral("Only SomethingQt tasks can be imported."),
             QStringLiteral("The imported task source type was not somethingqt."),
             QStringLiteral("create Planner import")));
-    return createTaskImpl(std::move(task), allowAdditionalCopy);
+    return createTaskImpl(task, allowAdditionalCopy);
 }
 
 Result<QHash<QString, int>> SqlPlannerRepository::importedSourceTaskCounts(
@@ -196,13 +292,19 @@ Result<QHash<QString, int>> SqlPlannerRepository::importedSourceTaskCounts(
     return Result<QHash<QString, int>>::success(std::move(counts));
 }
 
-Result<PlannerTask> SqlPlannerRepository::createTaskImpl(PlannerTask task, bool allowAdditionalCopy)
+Result<PlannerTask> SqlPlannerRepository::createTaskImpl(const PlannerTask& task, bool allowAdditionalCopy)
 {
     if (!onOwnerThread())
         return threadFailure<PlannerTask>(QStringLiteral("create Planner task"));
-    database::SqlTransactionGuard transaction(m_database.database());
-    if (!transaction.active())
-        return Result<PlannerTask>::failure(*transaction.error());
+    return inTransaction<PlannerTask>(m_database.database(), [&] {
+        const auto inserted = insertTask(task, allowAdditionalCopy);
+        if (!inserted) return Result<PlannerTask>::failure(inserted.error());
+        return getTask(task.workspaceId, task.id);
+    });
+}
+
+Result<void> SqlPlannerRepository::insertTask(const PlannerTask& task, bool allowAdditionalCopy)
+{
     QSqlQuery query(m_database.database());
     query.prepare(QStringLiteral(
         "INSERT INTO "
@@ -252,9 +354,9 @@ Result<PlannerTask> SqlPlannerRepository::createTaskImpl(PlannerTask task, bool 
     query.addBindValue(task.workspaceId);
     query.addBindValue(m_accountId.toString());
     if (!query.exec())
-        return sqlFailure<PlannerTask>(query, QStringLiteral("create Planner task"));
+        return sqlFailure<void>(query, QStringLiteral("create Planner task"));
     if (query.numRowsAffected() != 1)
-        return missing<PlannerTask>(QStringLiteral("create Planner task"));
+        return missing<void>(QStringLiteral("create Planner task"));
     query.finish();
 
     if (task.sourceType == QStringLiteral("somethingqt"))
@@ -267,10 +369,10 @@ Result<PlannerTask> SqlPlannerRepository::createTaskImpl(PlannerTask task, bool 
         existing.addBindValue(task.sourceProfileIdentity);
         existing.addBindValue(task.sourceTaskId);
         if (!existing.exec() || !existing.next())
-            return sqlFailure<PlannerTask>(existing, QStringLiteral("check Planner import duplicates"));
+            return sqlFailure<void>(existing, QStringLiteral("check Planner import duplicates"));
         const int previousCopy = existing.value(0).toInt();
         if (previousCopy > 0 && !allowAdditionalCopy)
-            return Result<PlannerTask>::failure(AppError::failure(
+            return Result<void>::failure(AppError::failure(
                 ErrorCode::InvalidArgument, ErrorCategory::Workspace,
                 QStringLiteral("This SomethingQt task has already been imported into this workspace."),
                 QStringLiteral("Default import policy skips a source task already recorded for this workspace."),
@@ -296,7 +398,7 @@ Result<PlannerTask> SqlPlannerRepository::createTaskImpl(PlannerTask task, bool 
         provenance.addBindValue(timestamp(task.importedAtUtc));
         provenance.addBindValue(copyNumber);
         if (!provenance.exec())
-            return sqlFailure<PlannerTask>(provenance,
+            return sqlFailure<void>(provenance,
                                            QStringLiteral("record Planner import provenance"));
     }
     QSet<QString> tagNames;
@@ -318,7 +420,7 @@ Result<PlannerTask> SqlPlannerRepository::createTaskImpl(PlannerTask task, bool 
         tag.addBindValue(task.workspaceId);
         tag.addBindValue(m_accountId.toString());
         if (!tag.exec())
-            return sqlFailure<PlannerTask>(tag, QStringLiteral("create Planner task tag"));
+            return sqlFailure<void>(tag, QStringLiteral("create Planner task tag"));
         tag.finish();
         QSqlQuery link(m_database.database());
         link.prepare(
@@ -329,7 +431,7 @@ Result<PlannerTask> SqlPlannerRepository::createTaskImpl(PlannerTask task, bool 
         link.addBindValue(task.workspaceId);
         link.addBindValue(normalized);
         if (!link.exec())
-            return sqlFailure<PlannerTask>(link, QStringLiteral("link Planner task tag"));
+            return sqlFailure<void>(link, QStringLiteral("link Planner task tag"));
     }
     for (const PlannerSubtask &subtask : task.subtasks)
     {
@@ -349,13 +451,10 @@ Result<PlannerTask> SqlPlannerRepository::createTaskImpl(PlannerTask task, bool 
         insertSubtask.addBindValue(timestamp(task.createdAtUtc));
         insertSubtask.addBindValue(timestamp(task.updatedAtUtc));
         if (!insertSubtask.exec())
-            return sqlFailure<PlannerTask>(insertSubtask,
+            return sqlFailure<void>(insertSubtask,
                                            QStringLiteral("create Planner task subtask"));
     }
-    auto committed = transaction.commit();
-    if (!committed)
-        return Result<PlannerTask>::failure(committed.error());
-    return getTask(task.workspaceId, task.id);
+    return Result<void>::success();
 }
 
 Result<PlannerTask> SqlPlannerRepository::getTask(const QString &workspaceId, const QString &taskId)
@@ -760,6 +859,13 @@ Result<PlannerTask> SqlPlannerRepository::updateTask(PlannerTask task, qint64 ex
 {
     if (!onOwnerThread())
         return threadFailure<PlannerTask>(QStringLiteral("update Planner task"));
+    const auto written = writeTaskFields(task, expectedRevision);
+    if (!written) return Result<PlannerTask>::failure(written.error());
+    return getTask(task.workspaceId, task.id);
+}
+
+Result<void> SqlPlannerRepository::writeTaskFields(const PlannerTask& task, qint64 expectedRevision)
+{
     QSqlQuery query(m_database.database());
     query.prepare(
         QStringLiteral("UPDATE planner_tasks SET "
@@ -806,10 +912,10 @@ Result<PlannerTask> SqlPlannerRepository::updateTask(PlannerTask task, qint64 ex
     query.addBindValue(task.workspaceId);
     query.addBindValue(m_accountId.toString());
     if (!query.exec())
-        return sqlFailure<PlannerTask>(query, QStringLiteral("update Planner task"));
+        return sqlFailure<void>(query, QStringLiteral("update Planner task"));
     if (query.numRowsAffected() != 1)
-        return conflict<PlannerTask>(QStringLiteral("update Planner task"));
-    return getTask(task.workspaceId, task.id);
+        return conflict<void>(QStringLiteral("update Planner task"));
+    return Result<void>::success();
 }
 
 Result<void> SqlPlannerRepository::removeTask(const QString &workspaceId, const QString &taskId,
@@ -878,26 +984,18 @@ Result<void> SqlPlannerRepository::reorderTasks(const QString &workspaceId,
     return transaction.commit();
 }
 
-Result<void> SqlPlannerRepository::setTags(const QString &workspaceId, const QString &taskId,
-                                           const QStringList &tags, qint64 expectedRevision)
+Result<void> SqlPlannerRepository::setTags(const QString& workspaceId, const QString& taskId,
+                                           const QStringList& tags, qint64 expectedRevision)
 {
-    if (!onOwnerThread())
-        return threadFailure<void>(QStringLiteral("set Planner task tags"));
-    database::SqlTransactionGuard transaction(m_database.database());
-    if (!transaction.active())
-        return Result<void>::failure(*transaction.error());
-    QSqlQuery exists(m_database.database());
-    exists.prepare(
-        QStringLiteral("SELECT 1 FROM planner_tasks t JOIN workspaces w ON w.id=t.workspace_id "
-                       "WHERE t.id=? AND t.workspace_id=? AND w.account_id=?"));
-    exists.addBindValue(taskId);
-    exists.addBindValue(workspaceId);
-    exists.addBindValue(m_accountId.toString());
-    if (!exists.exec())
-        return sqlFailure<void>(exists, QStringLiteral("validate Planner task tags"));
-    if (!exists.next())
-        return missing<void>(QStringLiteral("set Planner task tags"));
-    exists.finish();
+    const auto operation = QStringLiteral("set Planner task tags");
+    if (!onOwnerThread()) return threadFailure<void>(operation);
+    return mutateTaskRelation(m_database.database(), m_accountId, workspaceId, taskId,
+                              expectedRevision, operation, [&] { return writeTags(workspaceId, taskId, tags); });
+}
+
+Result<void> SqlPlannerRepository::writeTags(const QString& workspaceId, const QString& taskId,
+                                             const QStringList& tags)
+{
     QHash<QString, QString> previousTags;
     QSqlQuery readTags(m_database.database());
     readTags.prepare(QStringLiteral(
@@ -908,10 +1006,6 @@ Result<void> SqlPlannerRepository::setTags(const QString &workspaceId, const QSt
     if (!readTags.exec()) return sqlFailure<void>(readTags, QStringLiteral("read Planner task tags"));
     while (readTags.next()) previousTags.insert(readTags.value(1).toString(), readTags.value(0).toString());
     readTags.finish();
-    auto advanced = advanceTaskRevision(m_database.database(), m_accountId, workspaceId, taskId,
-                                        expectedRevision, QStringLiteral("set Planner task tags"));
-    if (!advanced)
-        return advanced;
     QSqlQuery clear(m_database.database());
     clear.prepare(
         QStringLiteral("DELETE FROM planner_task_tags WHERE workspace_id=? AND task_id=?"));
@@ -971,7 +1065,7 @@ Result<void> SqlPlannerRepository::setTags(const QString &workspaceId, const QSt
                         {QStringLiteral("name"), it.value()}});
         if (!activity) return activity;
     }
-    return transaction.commit();
+    return Result<void>::success();
 }
 
 Result<PlannerSubtask> SqlPlannerRepository::addSubtask(const QString &workspaceId,
@@ -979,17 +1073,21 @@ Result<PlannerSubtask> SqlPlannerRepository::addSubtask(const QString &workspace
                                                         PlannerSubtask subtask,
                                                         qint64 expectedRevision)
 {
-    if (!onOwnerThread())
-        return threadFailure<PlannerSubtask>(QStringLiteral("add Planner subtask"));
+    const auto operation = QStringLiteral("add Planner subtask");
+    if (!onOwnerThread()) return threadFailure<PlannerSubtask>(operation);
     if (subtask.title.trimmed().isEmpty() || subtask.position < 0)
-        return missing<PlannerSubtask>(QStringLiteral("add Planner subtask"));
-    database::SqlTransactionGuard transaction(m_database.database());
-    if (!transaction.active())
-        return Result<PlannerSubtask>::failure(*transaction.error());
-    auto advanced = advanceTaskRevision(m_database.database(), m_accountId, workspaceId, taskId,
-                                        expectedRevision, QStringLiteral("add Planner subtask"));
-    if (!advanced)
-        return Result<PlannerSubtask>::failure(advanced.error());
+        return missing<PlannerSubtask>(operation);
+    const auto written = mutateTaskRelation(m_database.database(), m_accountId, workspaceId, taskId,
+                                            expectedRevision, operation, [&] {
+        return insertSubtask(workspaceId, taskId, subtask);
+    });
+    if (!written) return Result<PlannerSubtask>::failure(written.error());
+    return Result<PlannerSubtask>::success(std::move(subtask));
+}
+
+Result<void> SqlPlannerRepository::insertSubtask(const QString& workspaceId, const QString& taskId,
+                                            const PlannerSubtask& subtask)
+{
     QSqlQuery query(m_database.database());
     query.prepare(QStringLiteral(
         "INSERT INTO "
@@ -1008,18 +1106,15 @@ Result<PlannerSubtask> SqlPlannerRepository::addSubtask(const QString &workspace
     query.addBindValue(workspaceId);
     query.addBindValue(m_accountId.toString());
     if (!query.exec())
-        return sqlFailure<PlannerSubtask>(query, QStringLiteral("add Planner subtask"));
+        return sqlFailure<void>(query, QStringLiteral("add Planner subtask"));
     if (query.numRowsAffected() != 1)
-        return missing<PlannerSubtask>(QStringLiteral("add Planner subtask"));
+        return missing<void>(QStringLiteral("add Planner subtask"));
     auto activity = recordTaskActivity(m_database.database(), workspaceId, taskId,
         QStringLiteral("task.relationship"), QStringLiteral("Subtask added"),
         QJsonObject{{QStringLiteral("relation"), QStringLiteral("subtask")},
                     {QStringLiteral("subtaskId"), subtask.id}, {QStringLiteral("title"), subtask.title}});
-    if (!activity) return Result<PlannerSubtask>::failure(activity.error());
-    auto committed = transaction.commit();
-    if (!committed)
-        return Result<PlannerSubtask>::failure(committed.error());
-    return Result<PlannerSubtask>::success(std::move(subtask));
+    if (!activity) return Result<void>::failure(activity.error());
+    return Result<void>::success();
 }
 
 Result<PlannerSubtask> SqlPlannerRepository::updateSubtask(const QString &workspaceId,
@@ -1027,22 +1122,26 @@ Result<PlannerSubtask> SqlPlannerRepository::updateSubtask(const QString &worksp
                                                            PlannerSubtask subtask,
                                                            qint64 expectedRevision)
 {
-    if (!onOwnerThread())
-        return threadFailure<PlannerSubtask>(QStringLiteral("update Planner subtask"));
+    const auto operation = QStringLiteral("update Planner subtask");
+    if (!onOwnerThread()) return threadFailure<PlannerSubtask>(operation);
     if (subtask.title.trimmed().isEmpty() || subtask.position < 0)
-        return missing<PlannerSubtask>(QStringLiteral("update Planner subtask"));
-    database::SqlTransactionGuard transaction(m_database.database());
-    if (!transaction.active())
-        return Result<PlannerSubtask>::failure(*transaction.error());
-    auto advanced = advanceTaskRevision(m_database.database(), m_accountId, workspaceId, taskId,
-                                        expectedRevision, QStringLiteral("update Planner subtask"));
-    if (!advanced)
-        return Result<PlannerSubtask>::failure(advanced.error());
+        return missing<PlannerSubtask>(operation);
+    const auto written = mutateTaskRelation(m_database.database(), m_accountId, workspaceId, taskId,
+                                            expectedRevision, operation, [&] {
+        return writeSubtask(workspaceId, taskId, subtask);
+    });
+    if (!written) return Result<PlannerSubtask>::failure(written.error());
+    return Result<PlannerSubtask>::success(std::move(subtask));
+}
+
+Result<void> SqlPlannerRepository::writeSubtask(const QString& workspaceId, const QString& taskId,
+                                            const PlannerSubtask& subtask)
+{
     QSqlQuery previous(m_database.database());
     previous.prepare(QStringLiteral("SELECT title,is_completed FROM planner_subtasks WHERE id=? AND task_id=? AND workspace_id=?"));
     previous.addBindValue(subtask.id); previous.addBindValue(taskId); previous.addBindValue(workspaceId);
-    if (!previous.exec()) return sqlFailure<PlannerSubtask>(previous, QStringLiteral("read Planner subtask"));
-    if (!previous.next()) return missing<PlannerSubtask>(QStringLiteral("update Planner subtask"));
+    if (!previous.exec()) return sqlFailure<void>(previous, QStringLiteral("read Planner subtask"));
+    if (!previous.next()) return missing<void>(QStringLiteral("update Planner subtask"));
     const QString oldTitle = previous.value(0).toString();
     const bool oldCompleted = previous.value(1).toBool();
     previous.finish();
@@ -1060,42 +1159,39 @@ Result<PlannerSubtask> SqlPlannerRepository::updateSubtask(const QString &worksp
     query.addBindValue(workspaceId);
     query.addBindValue(m_accountId.toString());
     if (!query.exec())
-        return sqlFailure<PlannerSubtask>(query, QStringLiteral("update Planner subtask"));
+        return sqlFailure<void>(query, QStringLiteral("update Planner subtask"));
     if (query.numRowsAffected() != 1)
-        return missing<PlannerSubtask>(QStringLiteral("update Planner subtask"));
+        return missing<void>(QStringLiteral("update Planner subtask"));
     if (oldTitle != subtask.title) {
         auto activity = recordTaskActivity(m_database.database(), workspaceId, taskId,
             QStringLiteral("task.relationship"), QStringLiteral("Subtask changed"),
             QJsonObject{{QStringLiteral("relation"), QStringLiteral("subtask")},
                         {QStringLiteral("subtaskId"), subtask.id}, {QStringLiteral("field"), QStringLiteral("title")},
                         {QStringLiteral("from"), oldTitle}, {QStringLiteral("to"), subtask.title}});
-        if (!activity) return Result<PlannerSubtask>::failure(activity.error());
+        if (!activity) return Result<void>::failure(activity.error());
     }
     if (oldCompleted != subtask.completed) {
         auto activity = recordTaskActivity(m_database.database(), workspaceId, taskId,
             QStringLiteral("task.relationship"), subtask.completed ? QStringLiteral("Subtask completed") : QStringLiteral("Subtask reopened"),
             QJsonObject{{QStringLiteral("relation"), QStringLiteral("subtask")},
                         {QStringLiteral("subtaskId"), subtask.id}, {QStringLiteral("completed"), subtask.completed}});
-        if (!activity) return Result<PlannerSubtask>::failure(activity.error());
+        if (!activity) return Result<void>::failure(activity.error());
     }
-    auto committed = transaction.commit();
-    if (!committed)
-        return Result<PlannerSubtask>::failure(committed.error());
-    return Result<PlannerSubtask>::success(std::move(subtask));
+    return Result<void>::success();
 }
 
 Result<void> SqlPlannerRepository::removeSubtask(const QString &workspaceId, const QString &taskId,
                                                  const QString &subtaskId, qint64 expectedRevision)
 {
-    if (!onOwnerThread())
-        return threadFailure<void>(QStringLiteral("delete Planner subtask"));
-    database::SqlTransactionGuard transaction(m_database.database());
-    if (!transaction.active())
-        return Result<void>::failure(*transaction.error());
-    auto advanced = advanceTaskRevision(m_database.database(), m_accountId, workspaceId, taskId,
-                                        expectedRevision, QStringLiteral("delete Planner subtask"));
-    if (!advanced)
-        return advanced;
+    const auto operation = QStringLiteral("delete Planner subtask");
+    if (!onOwnerThread()) return threadFailure<void>(operation);
+    return mutateTaskRelation(m_database.database(), m_accountId, workspaceId, taskId,
+                              expectedRevision, operation, [&] { return deleteSubtask(workspaceId, taskId, subtaskId); });
+}
+
+Result<void> SqlPlannerRepository::deleteSubtask(const QString& workspaceId, const QString& taskId,
+                                            const QString& subtaskId)
+{
     QSqlQuery previous(m_database.database());
     previous.prepare(QStringLiteral("SELECT title FROM planner_subtasks WHERE id=? AND task_id=? AND workspace_id=?"));
     previous.addBindValue(subtaskId); previous.addBindValue(taskId); previous.addBindValue(workspaceId);
@@ -1119,7 +1215,7 @@ Result<void> SqlPlannerRepository::removeSubtask(const QString &workspaceId, con
         QJsonObject{{QStringLiteral("relation"), QStringLiteral("subtask")},
                     {QStringLiteral("subtaskId"), subtaskId}, {QStringLiteral("title"), title}});
     if (!activity) return activity;
-    return transaction.commit();
+    return Result<void>::success();
 }
 
 Result<void> SqlPlannerRepository::reorderSubtasks(const QString &workspaceId,
@@ -1511,50 +1607,66 @@ Result<void> SqlPlannerRepository::removeMilestone(const QString &workspaceId,
     return transaction.commit();
 }
 
-Result<void> SqlPlannerRepository::addDependency(const QString &workspaceId, const QString &taskId,
-                                                 const QString &dependsOnTaskId,
-                                                 qint64 expectedRevision)
+Result<void> SqlPlannerRepository::addDependency(const QString& workspaceId, const QString& taskId,
+                                                 const QString& dependsOnTaskId, qint64 expectedRevision)
 {
-    if (!onOwnerThread())
-        return threadFailure<void>(QStringLiteral("add Planner dependency"));
-    if (taskId == dependsOnTaskId)
-        return missing<void>(QStringLiteral("add Planner dependency"));
-    database::SqlTransactionGuard transaction(m_database.database());
-    if (!transaction.active())
-        return Result<void>::failure(*transaction.error());
-    QSqlQuery endpoints(m_database.database());
-    endpoints.prepare(QStringLiteral(
-        "SELECT COUNT(*) FROM planner_tasks t JOIN workspaces w ON w.id=t.workspace_id WHERE "
-        "t.workspace_id=? AND t.id IN(?,?) AND w.account_id=?"));
-    endpoints.addBindValue(workspaceId);
-    endpoints.addBindValue(taskId);
-    endpoints.addBindValue(dependsOnTaskId);
-    endpoints.addBindValue(m_accountId.toString());
-    if (!endpoints.exec() || !endpoints.next())
-        return sqlFailure<void>(endpoints, QStringLiteral("validate Planner dependency"));
-    if (endpoints.value(0).toInt() != 2)
-        return missing<void>(QStringLiteral("add Planner dependency"));
-    endpoints.finish();
-    QSqlQuery graphQuery(m_database.database());
-    graphQuery.prepare(QStringLiteral(
-        "SELECT task_id,depends_on_task_id FROM planner_task_dependencies WHERE workspace_id=?"));
-    graphQuery.addBindValue(workspaceId);
-    if (!graphQuery.exec())
-        return sqlFailure<void>(graphQuery, QStringLiteral("read Planner dependency graph"));
+    const auto operation = QStringLiteral("add Planner dependency");
+    if (!onOwnerThread()) return threadFailure<void>(operation);
+    if (taskId == dependsOnTaskId) return missing<void>(operation);
+    return inTransaction<void>(m_database.database(), [&] {
+        const auto valid = validateDependencies(workspaceId, taskId, {dependsOnTaskId});
+        if (!valid) return valid;
+        const auto advanced = advanceTaskRevision(m_database.database(), m_accountId, workspaceId,
+                                                  taskId, expectedRevision, operation);
+        if (!advanced) return advanced;
+        return insertDependency(workspaceId, taskId, dependsOnTaskId);
+    });
+}
+
+Result<void> SqlPlannerRepository::validateDependencies(const QString& workspaceId,
+                                                        const QString& taskId,
+                                                        const QStringList& dependencies)
+{
+    const auto operation = QStringLiteral("validate Planner dependencies");
+    if (dependencies.isEmpty()) return Result<void>::success();
+    if (!uniqueIds(dependencies)) return missing<void>(operation);
+    QSqlQuery endpoint(m_database.database());
+    endpoint.prepare(QStringLiteral(
+        "SELECT 1 FROM planner_tasks t JOIN workspaces w ON w.id=t.workspace_id "
+        "WHERE t.workspace_id=? AND t.id=? AND w.account_id=?"));
+    for (const auto& id : dependencies) {
+        endpoint.bindValue(0, workspaceId);
+        endpoint.bindValue(1, id);
+        endpoint.bindValue(2, m_accountId.toString());
+        if (!endpoint.exec()) return sqlFailure<void>(endpoint, operation);
+        if (!endpoint.next()) return missing<void>(operation);
+        endpoint.finish();
+    }
+    QSqlQuery graph(m_database.database());
+    graph.prepare(QStringLiteral(
+        "SELECT task_id,depends_on_task_id FROM planner_task_dependencies "
+        "WHERE workspace_id=? AND task_id<>?"));
+    graph.addBindValue(workspaceId);
+    graph.addBindValue(taskId);
+    if (!graph.exec())
+        return sqlFailure<void>(graph, QStringLiteral("read Planner dependency graph"));
     QVector<QPair<QString, QString>> edges;
-    while (graphQuery.next())
-        edges.append({graphQuery.value(0).toString(), graphQuery.value(1).toString()});
-    graphQuery.finish();
-    if (domain::planner::PlannerRules::wouldCreateDependencyCycle(edges, taskId, dependsOnTaskId))
-        return Result<void>::failure(
-            AppError::failure(ErrorCode::InvalidArgument, ErrorCategory::Workspace,
-                              QStringLiteral("That dependency would create a cycle."),
-                              QStringLiteral("Dependency graph contains a path back to the task."),
-                              QStringLiteral("add Planner dependency")));
-    auto advanced = advanceTaskRevision(m_database.database(), m_accountId, workspaceId, taskId,
-                                        expectedRevision, QStringLiteral("add Planner dependency"));
-    if (!advanced)
-        return advanced;
+    while (graph.next()) edges.append({graph.value(0).toString(), graph.value(1).toString()});
+    // All proposed outgoing edges share the same source. A cycle exists if any target
+    // already reaches that source without traversing the source's old outgoing edges.
+    for (const auto& id : dependencies) {
+        if (domain::planner::PlannerRules::wouldCreateDependencyCycle(edges, taskId, id))
+            return Result<void>::failure(AppError::failure(
+                ErrorCode::InvalidArgument, ErrorCategory::Workspace,
+                QStringLiteral("That dependency would create a cycle."),
+                QStringLiteral("Dependency graph contains a path back to the task."), operation));
+    }
+    return Result<void>::success();
+}
+
+Result<void> SqlPlannerRepository::insertDependency(const QString& workspaceId, const QString& taskId,
+                                                    const QString& dependsOnTaskId)
+{
     QSqlQuery insert(m_database.database());
     insert.prepare(
         QStringLiteral("INSERT INTO "
@@ -1570,7 +1682,7 @@ Result<void> SqlPlannerRepository::addDependency(const QString &workspaceId, con
         QJsonObject{{QStringLiteral("relation"), QStringLiteral("dependency")},
                     {QStringLiteral("taskId"), dependsOnTaskId}});
     if (!activity) return activity;
-    return transaction.commit();
+    return Result<void>::success();
 }
 
 Result<void> SqlPlannerRepository::removeDependency(const QString &workspaceId,
@@ -1578,16 +1690,15 @@ Result<void> SqlPlannerRepository::removeDependency(const QString &workspaceId,
                                                     const QString &dependsOnTaskId,
                                                     qint64 expectedRevision)
 {
-    if (!onOwnerThread())
-        return threadFailure<void>(QStringLiteral("remove Planner dependency"));
-    database::SqlTransactionGuard transaction(m_database.database());
-    if (!transaction.active())
-        return Result<void>::failure(*transaction.error());
-    auto advanced =
-        advanceTaskRevision(m_database.database(), m_accountId, workspaceId, taskId,
-                            expectedRevision, QStringLiteral("remove Planner dependency"));
-    if (!advanced)
-        return advanced;
+    const auto operation = QStringLiteral("remove Planner dependency");
+    if (!onOwnerThread()) return threadFailure<void>(operation);
+    return mutateTaskRelation(m_database.database(), m_accountId, workspaceId, taskId,
+                              expectedRevision, operation, [&] { return deleteDependency(workspaceId, taskId, dependsOnTaskId); });
+}
+
+Result<void> SqlPlannerRepository::deleteDependency(const QString& workspaceId, const QString& taskId,
+                                            const QString& dependsOnTaskId)
+{
     QSqlQuery query(m_database.database());
     query.prepare(QStringLiteral(
         "DELETE FROM planner_task_dependencies WHERE workspace_id=? AND task_id=? AND "
@@ -1605,7 +1716,7 @@ Result<void> SqlPlannerRepository::removeDependency(const QString &workspaceId,
                         {QStringLiteral("taskId"), dependsOnTaskId}});
         if (!activity) return activity;
     }
-    return transaction.commit();
+    return Result<void>::success();
 }
 
 } // namespace devhub::infrastructure::planner

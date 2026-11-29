@@ -363,8 +363,16 @@ set_tests_properties(devhub.feature-regressions PROPERTIES
     ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>;PATH=path_list_prepend:$<IF:$<CONFIG:Debug>,${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/debug/bin,${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/bin>;TEMP=set:${CMAKE_CURRENT_BINARY_DIR};TMP=set:${CMAKE_CURRENT_BINARY_DIR}"
 )
 
-qt_add_executable(devhub_github_tests github_test.cpp)
-target_link_libraries(devhub_github_tests PRIVATE devhub_github Qt6::Test project_options project_warnings)
+qt_add_executable(devhub_github_tests
+    github_test.cpp
+    ../src/presentation/git/GitHubPullRequestsPanel.cpp
+    ../src/presentation/icons/IconLoader.cpp
+    ../src/presentation/theme/ThemePalette.cpp
+    ../src/presentation/theme/ThemeTokens.cpp
+    ../src/presentation/widgets/ReusableWidgets.cpp
+    ../src/presentation/widgets/SafeMarkdownBrowser.cpp)
+target_link_libraries(devhub_github_tests PRIVATE devhub_github devhub_planner
+    Qt6::Widgets Qt6::Svg Qt6::Test project_options project_warnings)
 add_test(NAME devhub.github COMMAND devhub_github_tests
     -o "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/github-tests.txt,txt"
     -o "-,txt")
@@ -376,7 +384,7 @@ qt_add_executable(devhub_reliability_tests
     reliability_test.cpp
     ../resources/database_migrations.qrc
 )
-target_link_libraries(devhub_reliability_tests PRIVATE devhub_notes_ui_test_support devhub_accounts devhub_ports
+target_link_libraries(devhub_reliability_tests PRIVATE devhub_notes_ui_test_support devhub_accounts devhub_logs devhub_ports
     Qt6::Widgets Qt6::Test project_options project_warnings)
 add_test(NAME devhub.reliability COMMAND devhub_reliability_tests
     -o "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/reliability-tests.txt,txt")

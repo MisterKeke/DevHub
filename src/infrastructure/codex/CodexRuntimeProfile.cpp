@@ -98,7 +98,8 @@ QString environmentValue(const QProcessEnvironment& environment, const QString& 
     return {};
 }
 }
-shared::common::Result<QStringList> CodexRuntimeProfile::launchArguments(QStringList disabledMcpServers)
+shared::common::Result<QStringList> CodexRuntimeProfile::launchArguments(QStringList disabledMcpServers,
+                                                                       bool disableImageTool)
 {
     using shared::common::Result;
     if (disabledMcpServers.size() > 64) return Result<QStringList>::failure(domain::errors::AppError::failure(
@@ -111,6 +112,7 @@ shared::common::Result<QStringList> CodexRuntimeProfile::launchArguments(QString
         "notify=[]", "desktop.ambient-suggestions-enabled=false"})
         arguments << "-c" << option;
     disabledMcpServers.removeDuplicates(); disabledMcpServers.sort();
+    if (disableImageTool) arguments << "-c" << "features.view_image=false";
     QStringList disabledEntries;
     for (const auto& name : disabledMcpServers) {
         bool valid = !name.isEmpty() && name.size() <= 128;
@@ -129,13 +131,15 @@ shared::common::Result<QStringList> CodexRuntimeProfile::launchArguments(QString
 bool CodexRuntimeProfile::acceptsLaunch(const QStringList& arguments)
 {
     const auto base = launchArguments().value();
-    if (arguments.size() != base.size() && arguments.size() != base.size() + 2) return false;
+    if (arguments.size() < base.size() || arguments.size() > base.size() + 4) return false;
     for (qsizetype i = 0; i < base.size(); ++i) if (arguments.at(i) != base.at(i)) return false;
-    if (arguments.size() == base.size()) return true;
-    if (arguments.at(base.size()) != "-c") return false;
+    const bool disableImageTool = arguments.mid(base.size(), 2) == QStringList{"-c", "features.view_image=false"};
+    const auto optionalMcp = base.size() + (disableImageTool ? 2 : 0);
+    if (arguments.size() == optionalMcp) return true;
+    if (arguments.size() != optionalMcp + 2 || arguments.at(optionalMcp) != "-c") return false;
     const auto servers = disabledServerNames(arguments.last());
     if (!servers) return false;
-    const auto canonical = launchArguments(*servers);
+    const auto canonical = launchArguments(*servers, disableImageTool);
     return canonical && arguments == canonical.value();
 }
 QStringList CodexRuntimeProfile::rejectionReasons(const QJsonObject& configResult, const QJsonObject& requirementsResult)
@@ -147,6 +151,7 @@ QStringList CodexRuntimeProfile::rejectionReasons(const QJsonObject& configResul
     if (!config.value("features").isObject()) reasons << "invalid-features";
     const auto features = config.value("features").toObject();
     for (const auto& name : restrictedFeatures()) if (!disabled(features.value(name))) reasons << "feature-not-disabled:" + name;
+    if (features.contains("view_image") && !disabled(features.value("view_image"))) reasons << "feature-not-disabled:view_image";
     if (config.value("web_search") != "disabled") reasons << "web-search-not-disabled";
     if (config.value("sandbox_mode") != "read-only" || config.value("approval_policy") != "on-request") reasons << "unsafe-default-policy";
     if (config.value("forced_login_method") != "chatgpt" || config.value("model_provider") != "openai") reasons << "unsupported-auth-or-provider";
@@ -243,7 +248,8 @@ QStringList CodexRuntimeProfile::inventoryRejectionReasons(const QString& method
     }
     if (!result.value("data").isArray()) return {"inventory-unverified"};
     const auto data = result.value("data").toArray();
-    if (data.size() > 256) return {"inventory-incomplete"};
+    if (data.size() > (method == "experimentalFeature/list" ? featureInventoryLimit : 256))
+        return {"inventory-incomplete"};
     if (method == "mcpServerStatus/list") {
         const auto configured = configResult.value("config").toObject().value("mcp_servers").toObject();
         QSet<QString> names;
@@ -306,6 +312,8 @@ QStringList CodexRuntimeProfile::inventoryRejectionReasons(const QString& method
                 && disabled(features.value("shell_tool").value("enabled"))) continue;
             reasons << "native-feature-enabled:" + name;
         }
+        if (features.contains("view_image") && !disabled(features.value("view_image").value("enabled")))
+            reasons << "native-feature-enabled:view_image";
         return reasons;
     }
     return {"inventory-unverified"};

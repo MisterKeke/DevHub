@@ -36,6 +36,25 @@
 
 namespace devhub::presentation::git {
 namespace {
+using Section = application::github::GitHubPullRequestSection;
+using SectionData = application::github::GitHubPullRequestSectionData;
+enum DetailTab { Overview, Files, Reviews, Checks, CIHistory };
+
+QLabel* statusLabel(QWidget* parent)
+{
+    auto* label = new QLabel(parent);
+    label->setTextFormat(Qt::PlainText);
+    label->setWordWrap(true);
+    label->hide();
+    return label;
+}
+
+void showStatus(QLabel* label, const QString& text)
+{
+    label->setText(text);
+    label->setVisible(!text.isEmpty());
+}
+
 QString safeStatus(const application::github::GitHubPullRequest& pullRequest)
 {
     return application::github::pullRequestStatusText(pullRequest);
@@ -244,6 +263,7 @@ GitHubPullRequestsPanel::GitHubPullRequestsPanel(application::github::GitHubServ
     auto* detailActions = new QHBoxLayout;
     m_detailHeading = new QLabel(tr("Select a Pull Request"), right);
     m_detailHeading->setObjectName(QStringLiteral("githubDetailHeading"));
+    m_detailHeading->setTextFormat(Qt::PlainText);
     m_detailHeading->setStyleSheet(QStringLiteral("font-weight: 600; font-size: 12pt;"));
     m_openOnGitHub = new QPushButton(tr("Open on GitHub"), right);
     m_openOnGitHub->setEnabled(false);
@@ -255,6 +275,7 @@ GitHubPullRequestsPanel::GitHubPullRequestsPanel(application::github::GitHubServ
     detailLayout->addLayout(detailActions);
 
     m_detailTabs = new QTabWidget(right);
+    m_detailTabs->setObjectName(QStringLiteral("githubPullRequestDetailTabs"));
     m_detailTabs->setDocumentMode(true);
     auto* overviewPage = new QWidget(m_detailTabs);
     auto* overviewLayout = new QVBoxLayout(overviewPage);
@@ -277,8 +298,11 @@ GitHubPullRequestsPanel::GitHubPullRequestsPanel(application::github::GitHubServ
     auto* filesPage = new QWidget(m_detailTabs);
     auto* filesLayout = new QVBoxLayout(filesPage);
     filesLayout->setContentsMargins(0, 0, 0, 0);
+    m_filesStatus = statusLabel(filesPage);
+    filesLayout->addWidget(m_filesStatus);
     auto* filesSplit = new QSplitter(Qt::Vertical, filesPage);
     m_files = new QListWidget(filesSplit);
+    m_files->setObjectName(QStringLiteral("githubPullRequestFiles"));
     m_filePatch = new QPlainTextEdit(filesSplit);
     m_filePatch->setReadOnly(true);
     m_filePatch->setPlaceholderText(tr("Select a changed file to inspect its available patch."));
@@ -288,18 +312,30 @@ GitHubPullRequestsPanel::GitHubPullRequestsPanel(application::github::GitHubServ
     auto* reviewsPage = new QWidget(m_detailTabs);
     auto* reviewsLayout = new QVBoxLayout(reviewsPage);
     reviewsLayout->setContentsMargins(0, 0, 0, 0);
+    m_reviewsStatus = statusLabel(reviewsPage);
+    reviewsLayout->addWidget(m_reviewsStatus);
     m_reviews = new QListWidget(reviewsPage);
+    m_reviews->setObjectName(QStringLiteral("githubPullRequestReviews"));
     m_reviewBody = new presentation::widgets::SafeMarkdownBrowser(reviewsPage);
     reviewsLayout->addWidget(m_reviews, 1);
     reviewsLayout->addWidget(m_reviewBody, 2);
     auto* checksPage = new QWidget(m_detailTabs);
     auto* checksLayout = new QVBoxLayout(checksPage);
     checksLayout->setContentsMargins(0, 0, 0, 0);
+    m_checksStatus = statusLabel(checksPage);
+    checksLayout->addWidget(m_checksStatus);
     m_checks = new QListWidget(checksPage);
+    m_checks->setObjectName(QStringLiteral("githubPullRequestChecks"));
+    m_runJobsStatus = statusLabel(checksPage);
+    m_runJobs = new QListWidget(checksPage);
+    m_runJobs->setObjectName(QStringLiteral("githubPullRequestRunJobs"));
+    m_runJobs->hide();
     m_checkDetails = new QPlainTextEdit(checksPage);
+    m_checkDetails->setObjectName(QStringLiteral("githubPullRequestCheckDetails"));
     m_checkDetails->setReadOnly(true);
     auto* checkActions = new QHBoxLayout;
     m_loadJobLogs = new QPushButton(tr("Load selected job log"), checksPage);
+    m_loadJobLogs->setObjectName(QStringLiteral("githubPullRequestLoadJobLog"));
     m_loadJobLogs->setEnabled(false);
     m_openCheckLink = new QPushButton(tr("Open in GitHub"), checksPage);
     m_openCheckLink->setEnabled(false);
@@ -307,6 +343,8 @@ GitHubPullRequestsPanel::GitHubPullRequestsPanel(application::github::GitHubServ
     checkActions->addWidget(m_openCheckLink);
     checkActions->addStretch();
     checksLayout->addWidget(m_checks, 1);
+    checksLayout->addWidget(m_runJobsStatus);
+    checksLayout->addWidget(m_runJobs, 1);
     checksLayout->addLayout(checkActions);
     checksLayout->addWidget(m_checkDetails, 1);
     auto* ciHistoryPage = new QWidget(m_detailTabs);
@@ -368,20 +406,30 @@ GitHubPullRequestsPanel::GitHubPullRequestsPanel(application::github::GitHubServ
         ++m_ciHistoryPage;
         m_service.loadWorkflowHistory(*repository, m_ciHistoryPage);
     });
-    connect(m_stateFilter, &QComboBox::currentIndexChanged, this, [this] { refresh(); });
+    connect(m_stateFilter, &QComboBox::currentIndexChanged, this, [this] {
+        clearDetails();
+        if (!m_connected) m_service.cancelDashboardRequests();
+        refresh();
+    });
     connect(m_search, &QLineEdit::textChanged, this, &GitHubPullRequestsPanel::filterRows);
     connect(m_repository, &QComboBox::currentIndexChanged, this, [this] {
-        m_service.cancelDashboardRequests();
+        clearDetails();
         const auto selected = selectedRepository();
-        if (!selected) {
+        if (!selected || !m_connected) {
             m_service.cancelDashboardRequests();
+            clearHistory();
             m_pullRequests.clear();
             m_table->setRowCount(0);
-            m_message->setText(m_repositories.isEmpty()
-                ? tr("This workspace has no GitHub HTTPS or SSH remote.")
-                : tr("Choose which GitHub remote this workspace uses for Pull Requests."));
-            notifyMonitorTarget();
-            return;
+            updateSummary();
+            m_refresh->setEnabled(false);
+            m_loadMore->hide();
+            if (!selected) {
+                m_message->setText(m_repositories.isEmpty()
+                    ? tr("This workspace has no GitHub HTTPS or SSH remote.")
+                    : tr("Choose which GitHub remote this workspace uses for Pull Requests."));
+                notifyMonitorTarget();
+                return;
+            }
         }
         notifyMonitorTarget();
         if (m_settings && !workspaceKey().isEmpty()) {
@@ -406,38 +454,30 @@ GitHubPullRequestsPanel::GitHubPullRequestsPanel(application::github::GitHubServ
         if (row < 0) { m_reviewBody->setSourceText(QString{}); return; }
         m_reviewBody->setSourceText(m_reviews->item(row)->data(Qt::UserRole).toString());
     });
-    connect(m_checks, &QListWidget::currentRowChanged, this, [this](int row) {
-        m_checkLogJobId = 0;
-        m_loadJobLogs->setEnabled(false);
-        m_openCheckLink->setEnabled(false);
-        if (row < 0) { m_checkDetails->clear(); return; }
-        const auto* item = m_checks->item(row);
-        m_checkDetails->setPlainText(item->data(Qt::UserRole).toString());
-        m_checkLogJobId = item->data(Qt::UserRole + 3).toLongLong();
-        m_loadJobLogs->setEnabled(m_checkLogJobId > 0);
-        m_openCheckLink->setEnabled(trustedGitHubWebUrl(item->data(Qt::UserRole + 2).toString()));
+    connect(m_checks, &QListWidget::currentRowChanged, this, [this] {
+        const auto* item = m_checks->currentItem();
+        m_currentCheckRunId = item ? item->data(Qt::UserRole + 1).toLongLong() : 0;
+        m_runJobs->clear();
+        m_runJobs->hide();
+        showStatus(m_runJobsStatus, m_currentCheckRunId > 0 ? tr("Loading failed jobs…") : QString{});
+        updateCheckSelection();
+        if (m_currentCheckRunId > 0) m_service.loadPullRequestRunJobs(m_currentCheckRunId);
     });
+    connect(m_checks, &QListWidget::itemClicked, this, [this] { m_runJobs->setCurrentRow(-1); });
+    connect(m_runJobs, &QListWidget::currentRowChanged, this, &GitHubPullRequestsPanel::updateCheckSelection);
     connect(m_loadJobLogs, &QPushButton::clicked, this, [this] {
-        const auto repository = selectedRepository();
-        if (!repository || m_checkLogJobId <= 0) return;
+        if (m_checkLogJobId <= 0) return;
         m_checkDetails->setPlainText(tr("Downloading a bounded GitHub Actions log…"));
         m_loadJobLogs->setEnabled(false);
-        m_service.loadWorkflowJobLogs(*repository, m_checkLogJobId);
+        m_service.loadPullRequestJobLogs(m_checkLogJobId);
     });
     connect(m_openCheckLink, &QPushButton::clicked, this, [this] {
-        const auto* item = m_checks->currentItem();
+        const auto* item = m_runJobs->currentItem() ? m_runJobs->currentItem() : m_checks->currentItem();
         if (!item) return;
         const QUrl url(item->data(Qt::UserRole + 2).toString(), QUrl::StrictMode);
         if (trustedGitHubWebUrl(url.toString())) QDesktopServices::openUrl(url);
     });
-    connect(m_detailTabs, &QTabWidget::currentChanged, this, [this](int index) {
-        if (index != m_detailTabs->indexOf(m_ciHistoryTable->parentWidget()) || m_ciHistoryPage != 0) return;
-        const auto repository = selectedRepository();
-        if (!repository) return;
-        m_ciHistoryPage = 1;
-        m_ciHistoryMessage->setText(tr("Loading recent repository workflow runs…"));
-        m_service.loadWorkflowHistory(*repository, m_ciHistoryPage);
-    });
+    connect(m_detailTabs, &QTabWidget::currentChanged, this, &GitHubPullRequestsPanel::loadCurrentTab);
     connect(m_ciHistoryTable, &QTableWidget::currentCellChanged, this,
         [this](int row, int, int, int) {
             if (row < 0 || !m_ciHistoryTable->item(row, 0)) return;
@@ -480,9 +520,8 @@ GitHubPullRequestsPanel::GitHubPullRequestsPanel(application::github::GitHubServ
         if (trustedGitHubWebUrl(url.toString())) QDesktopServices::openUrl(url);
     });
     connect(m_openOnGitHub, &QPushButton::clicked, this, [this] {
-        for (const auto& pullRequest : m_pullRequests)
-            if (pullRequest.number == m_selectedNumber && trustedGitHubWebUrl(pullRequest.htmlUrl))
-                QDesktopServices::openUrl(QUrl(pullRequest.htmlUrl));
+        if (m_selectedPullRequest && trustedGitHubWebUrl(m_selectedPullRequest->htmlUrl))
+            QDesktopServices::openUrl(QUrl(m_selectedPullRequest->htmlUrl));
     });
     connect(m_linkTask, &QPushButton::clicked, this, &GitHubPullRequestsPanel::linkToPlannerTask);
     connect(m_openLinkedTask, &QPushButton::clicked, this, [this] {
@@ -497,6 +536,8 @@ GitHubPullRequestsPanel::GitHubPullRequestsPanel(application::github::GitHubServ
 
     const auto updateConnectionBadge = [this](const application::github::GitHubConnection& state) {
         const bool connected = state.state == application::github::GitHubConnection::State::Connected;
+        const bool wasConnected = m_connected;
+        m_connected = connected;
         const bool pending = state.state == application::github::GitHubConnection::State::Connecting
             || state.state == application::github::GitHubConnection::State::WaitingForAuthorization
             || state.state == application::github::GitHubConnection::State::Verifying;
@@ -510,6 +551,15 @@ GitHubPullRequestsPanel::GitHubPullRequestsPanel(application::github::GitHubServ
         m_connectionStatus->setStyleSheet(QStringLiteral("QLabel { background: %1; border: 1px solid %2; border-radius: 16px; padding: 6px 10px; font-weight: 600; }")
             .arg(presentation::theme::ThemePalette::color(presentation::theme::ColorToken::ActiveSurface).name(), accent));
         if (!connected) {
+            using State = application::github::GitHubConnection::State;
+            if (state.state == State::Locked || state.state == State::Disconnected
+                || state.state == State::NotConfigured) {
+                clearDetails();
+                clearHistory();
+                m_pullRequests.clear();
+                m_table->setRowCount(0);
+                updateSummary();
+            }
             m_message->setText(state.message.isEmpty()
                 ? tr("Connect GitHub in Settings → Integrations → GitHub to use this dashboard.") : state.message);
             m_refresh->setEnabled(false);
@@ -517,7 +567,7 @@ GitHubPullRequestsPanel::GitHubPullRequestsPanel(application::github::GitHubServ
         } else {
             m_refresh->setEnabled(selectedRepository().has_value());
             if (m_message->text().startsWith(tr("Connect GitHub"))) m_message->setText(tr("Select a repository and refresh."));
-            if (selectedRepository() && m_table->rowCount() == 0) refresh();
+            if (!wasConnected && selectedRepository()) refresh();
         }
     };
     connect(&m_service, &application::github::GitHubService::connectionChanged, this, updateConnectionBadge);
@@ -561,24 +611,61 @@ GitHubPullRequestsPanel::GitHubPullRequestsPanel(application::github::GitHubServ
                 m_table->setItem(row, 4, new QTableWidgetItem);
                 setStatusItem(m_table->item(row, 4), safeStatus(pullRequest));
                 m_table->setItem(row, 5, new QTableWidgetItem);
-                setStatusItem(m_table->item(row, 5), tr("Select to load"));
+                setStatusItem(m_table->item(row, 5), tr("Unknown"));
                 m_table->setItem(row, 6, new QTableWidgetItem);
-                setStatusItem(m_table->item(row, 6), tr("Select to load"));
+                setStatusItem(m_table->item(row, 6), tr("Unknown"));
             }
             m_table->setSortingEnabled(sorting);
             updateSummary();
             m_message->setText(m_pullRequests.isEmpty()
                 ? tr("No Pull Requests match this filter.")
-                : tr("Showing %1 Pull Request(s). Select one to load reviews, changed files, and CI details.")
+                : tr("Showing %1 Pull Request(s). Select one to view its details.")
                       .arg(m_pullRequests.size()));
+            applySelectedStatus();
             filterRows();
+            for (int row = 0; row < m_table->rowCount(); ++row) {
+                if (m_table->item(row, 0)->data(Qt::UserRole).toInt() == m_selectedNumber) {
+                    m_table->setCurrentCell(row, 0);
+                    break;
+                }
+            }
         });
     connect(&m_service, &application::github::GitHubService::pullRequestDetailsLoaded, this,
-        [this](application::github::GitHubPullRequestDetails details, QString error) {
-            if (!error.isEmpty()) { m_message->setText(error); return; }
-            if (details.pullRequest.number != m_selectedNumber) return;
-            updateSelectedStatus(details);
-            renderDetails(details);
+        [this](application::github::GitHubPullRequest pullRequest, QString error) {
+            if (!error.isEmpty()) {
+                m_detailHeading->setText(tr("Pull Request #%1 is unavailable").arg(m_selectedNumber));
+                m_overview->setPlaceholderText(error);
+                for (auto* label : {m_filesStatus, m_reviewsStatus, m_checksStatus}) showStatus(label, error);
+                return;
+            }
+            if (pullRequest.number != m_selectedNumber) return;
+            m_selectedPullRequest = std::move(pullRequest);
+            renderOverview(*m_selectedPullRequest);
+            loadCurrentTab();
+        });
+    connect(&m_service, &application::github::GitHubService::pullRequestSectionLoaded, this,
+        [this](int number, Section section, SectionData data) {
+            if (number != m_selectedNumber) return;
+            renderSection(section, data);
+            updateSelectedStatus(section, data);
+        });
+    connect(&m_service, &application::github::GitHubService::pullRequestRunJobsLoaded, this,
+        [this](qint64 runId, const QVector<application::github::GitHubWorkflowJob>& jobs, const QString& error) {
+            if (runId != m_currentCheckRunId) return;
+            m_runJobs->clear();
+            for (const auto& job : jobs) {
+                auto* item = new QListWidgetItem(tr("Failed job: %1").arg(job.name), m_runJobs);
+                QStringList steps;
+                for (const auto& step : job.failedSteps) steps << tr("Failed step: %1").arg(step);
+                item->setData(Qt::UserRole, tr("Job: %1\nConclusion: %2\nStarted: %3\nCompleted: %4\n%5")
+                    .arg(job.name, job.conclusion, dateText(job.startedAtUtc), dateText(job.completedAtUtc),
+                         steps.join(QLatin1Char('\n'))));
+                item->setData(Qt::UserRole + 2, job.htmlUrl);
+                item->setData(Qt::UserRole + 3, job.id);
+            }
+            m_runJobs->setVisible(!jobs.isEmpty());
+            showStatus(m_runJobsStatus, !error.isEmpty() ? error
+                : jobs.isEmpty() ? tr("No failed jobs were returned for this workflow run.") : QString{});
         });
     connect(&m_service, &application::github::GitHubService::workflowRunJobsLoaded, this,
         [this](qint64 runId, QVector<application::github::GitHubWorkflowJob> jobs, QString error) {
@@ -605,18 +692,19 @@ GitHubPullRequestsPanel::GitHubPullRequestsPanel(application::github::GitHubServ
             if (jobs.isEmpty()) m_ciHistoryDetails->setPlainText(tr("No jobs were returned for this workflow run."));
             else m_ciHistoryJobs->setCurrentRow(0);
         });
+    const auto showLog = [this](QPlainTextEdit* display, QPushButton* button,
+                                const QString& text, bool truncated, const QString& error) {
+        display->setPlainText(!error.isEmpty() ? error
+            : text + (truncated ? tr("\n\n[Log excerpt truncated by DevHub's display limit.]\n") : QString{}));
+        button->setEnabled(true);
+    };
+    connect(&m_service, &application::github::GitHubService::pullRequestJobLogsLoaded, this,
+        [this, showLog](qint64 jobId, const QString& text, bool truncated, const QString& error) {
+            if (jobId == m_checkLogJobId) showLog(m_checkDetails, m_loadJobLogs, text, truncated, error);
+        });
     connect(&m_service, &application::github::GitHubService::workflowJobLogsLoaded, this,
-        [this](qint64 jobId, QString text, bool truncated, QString error) {
-            const QString result = !error.isEmpty() ? error
-                : text + (truncated ? tr("\n\n[Log excerpt truncated by DevHub's display limit.]\n") : QString{});
-            if (jobId == m_checkLogJobId) {
-                m_checkDetails->setPlainText(result);
-                m_loadJobLogs->setEnabled(true);
-            }
-            if (jobId == m_historyLogJobId) {
-                m_ciHistoryDetails->setPlainText(result);
-                m_loadHistoryJobLogs->setEnabled(true);
-            }
+        [this, showLog](qint64 jobId, const QString& text, bool truncated, const QString& error) {
+            if (jobId == m_historyLogJobId) showLog(m_ciHistoryDetails, m_loadHistoryJobLogs, text, truncated, error);
         });
     connect(&m_service, &application::github::GitHubService::workflowHistoryLoaded, this,
         [this](QVector<application::github::GitHubWorkflowRun> runs, bool hasMore, int page, QString error) {
@@ -659,22 +747,16 @@ void GitHubPullRequestsPanel::setWorkspace(std::optional<QUuid> workspaceId)
     m_pullRequests.clear();
     m_table->setRowCount(0);
     updateSummary();
-    m_ciHistoryPage = 0;
-    m_ciHistoryHasMore = false;
-    m_ciHistoryTable->setRowCount(0);
-    m_ciHistoryJobs->clear();
-    m_ciHistoryMore->setEnabled(false);
-    m_ciHistoryDetails->clear();
-    m_currentHistoryRunId = 0;
-    m_checkLogJobId = 0;
-    m_historyLogJobId = 0;
+    clearDetails();
+    clearHistory();
+    const QSignalBlocker blocker(m_repository);
     m_repository->clear();
     m_repository->addItem(tr("No GitHub remote"));
+    m_currentPage = 0;
+    m_hasMore = false;
+    m_refresh->setEnabled(false);
+    m_loadMore->hide();
     m_message->setText(workspaceId ? tr("Reading Git remotes…") : tr("Select a workspace to inspect Pull Requests."));
-    m_selectedNumber = 0;
-    m_detailHeading->setText(tr("Select a Pull Request"));
-    m_openOnGitHub->setEnabled(false);
-    m_linkTask->setEnabled(false);
     notifyMonitorTarget();
 }
 
@@ -706,25 +788,8 @@ void GitHubPullRequestsPanel::setLocalBranch(QString branch)
 
 void GitHubPullRequestsPanel::setRepositories(QVector<application::github::GitHubRepository> repositories)
 {
-    const QString previous = selectedRepository() ? selectedRepository()->remoteName : QString{};
-    const bool changed = repositories != m_repositories;
-    if (changed) {
-        m_service.cancelDashboardRequests();
-        m_pullRequests.clear();
-        m_table->setRowCount(0);
-        m_selectedNumber = 0;
-        m_detailHeading->setText(tr("Select a Pull Request"));
-        m_overview->setSourceText(QString{});
-        m_openOnGitHub->setEnabled(false);
-        m_linkTask->setEnabled(false);
-        updateSummary();
-    }
+    const auto previous = selectedRepository();
     m_repositories = std::move(repositories);
-    m_ciHistoryPage = 0;
-    m_ciHistoryHasMore = false;
-    m_ciHistoryTable->setRowCount(0);
-    m_ciHistoryJobs->clear();
-    m_ciHistoryMore->setEnabled(false);
     const QSignalBlocker blocker(m_repository);
     m_repository->clear();
     m_repository->addItem(m_repositories.isEmpty() ? tr("No GitHub remote") : tr("Choose GitHub remote…"));
@@ -735,7 +800,7 @@ void GitHubPullRequestsPanel::setRepositories(QVector<application::github::GitHu
                                           {QStringLiteral("name"), repository.name}});
     const QString configured = m_settings && !workspaceKey().isEmpty()
         ? m_settings->value(QStringLiteral("github/remote"), workspaceKey()).toString() : QString{};
-    const QString desired = !configured.isEmpty() ? configured : previous;
+    const QString desired = !configured.isEmpty() ? configured : previous ? previous->remoteName : QString{};
     int selected = 0;
     for (int i = 0; i < m_repositories.size(); ++i) {
         if (m_repositories.at(i).remoteName == desired) { selected = i + 1; break; }
@@ -743,6 +808,15 @@ void GitHubPullRequestsPanel::setRepositories(QVector<application::github::GitHu
     if (selected == 0 && m_repositories.size() == 1) selected = 1;
     m_repository->setCurrentIndex(selected);
     m_repository->setEnabled(m_repositories.size() > 0);
+    const bool changed = selectedRepository() != previous;
+    if (changed) {
+        m_service.cancelDashboardRequests();
+        clearDetails();
+        clearHistory();
+        m_pullRequests.clear();
+        m_table->setRowCount(0);
+        updateSummary();
+    }
     notifyMonitorTarget();
     m_refresh->setEnabled(selected > 0
         && m_service.connection().state == application::github::GitHubConnection::State::Connected);
@@ -756,7 +830,9 @@ void GitHubPullRequestsPanel::setRepositories(QVector<application::github::GitHu
         const auto saved = m_settings->setValue(QStringLiteral("github/remote"), m_repositories.at(selected - 1).remoteName, workspaceKey());
         if (!saved) m_message->setText(saved.error().userMessage);
     }
-    if (m_service.connection().state == application::github::GitHubConnection::State::Connected) refresh();
+    if (m_connected) {
+        if (m_currentPage == 0 || changed) refresh();
+    }
     else m_message->setText(tr("Connect GitHub in Settings → Integrations → GitHub to load Pull Requests."));
 }
 
@@ -771,21 +847,19 @@ void GitHubPullRequestsPanel::refresh()
             ? tr("This workspace has no GitHub remote.") : tr("Choose the GitHub remote for this workspace."));
         return;
     }
+    const int number = m_selectedNumber;
     m_service.cancelDashboardRequests();
+    clearDetails();
+    clearHistory();
     m_pullRequests.clear();
     m_table->setRowCount(0);
     updateSummary();
-    m_ciHistoryPage = 0;
-    m_ciHistoryHasMore = false;
-    m_ciHistoryTable->setRowCount(0);
-    m_ciHistoryDetails->clear();
-    m_currentHistoryRunId = 0;
-    m_checkLogJobId = 0;
-    m_historyLogJobId = 0;
     m_currentPage = 0;
     m_hasMore = false;
     m_loadMore->hide();
     loadPage(1);
+    if (number > 0) loadDetails(number);
+    loadCurrentTab();
 }
 
 void GitHubPullRequestsPanel::loadPage(int page)
@@ -802,19 +876,91 @@ void GitHubPullRequestsPanel::loadPage(int page)
 void GitHubPullRequestsPanel::loadDetails(int number)
 {
     const auto repository = selectedRepository();
-    if (!repository) return;
-    m_service.cancelDashboardRequests();
+    if (!m_connected || !repository || number == m_selectedNumber) return;
+    clearDetails();
     m_selectedNumber = number;
-    m_detailHeading->setText(tr("Loading Pull Request #%1…").arg(number));
-    m_openOnGitHub->setEnabled(false);
-    m_linkTask->setEnabled(false);
-    m_overview->setSourceText(QString{});
+    applySelectedStatus();
+    const QString loading = tr("Loading Pull Request #%1…").arg(number);
+    m_detailHeading->setText(loading);
+    m_overview->setPlaceholderText(loading);
+    for (auto* label : {m_filesStatus, m_reviewsStatus, m_checksStatus}) showStatus(label, loading);
     m_service.loadPullRequestDetails(*repository, number);
 }
 
-void GitHubPullRequestsPanel::renderDetails(const application::github::GitHubPullRequestDetails& details)
+void GitHubPullRequestsPanel::clearDetails()
 {
-    const auto& pr = details.pullRequest;
+    m_selectedNumber = 0;
+    m_selectedPullRequest.reset();
+    m_requestedSections.clear();
+    m_reviewStatus.clear();
+    m_checkStatus.clear();
+    m_detailHeading->setText(tr("Select a Pull Request"));
+    m_overview->setSourceText({});
+    m_overview->setPlaceholderText(tr("Pull Request details will appear here."));
+    m_openOnGitHub->setEnabled(false);
+    m_linkTask->setEnabled(false);
+    m_linkedTasks->clear();
+    m_openLinkedTask->setEnabled(false);
+    m_files->clear();
+    m_filePatch->clear();
+    m_reviews->clear();
+    m_reviewBody->setSourceText({});
+    m_checks->clear();
+    m_currentCheckRunId = 0;
+    m_runJobs->clear();
+    m_runJobs->hide();
+    updateCheckSelection();
+    for (auto* label : {m_filesStatus, m_reviewsStatus, m_checksStatus, m_runJobsStatus})
+        showStatus(label, {});
+}
+
+void GitHubPullRequestsPanel::clearHistory()
+{
+    m_ciHistoryPage = 0;
+    m_ciHistoryHasMore = false;
+    m_currentHistoryRunId = 0;
+    m_historyLogJobId = 0;
+    m_ciHistoryTable->setRowCount(0);
+    m_ciHistoryJobs->clear();
+    m_ciHistoryDetails->clear();
+    m_ciHistoryMore->setEnabled(false);
+    m_ciHistoryMore->hide();
+    m_loadHistoryJobLogs->setEnabled(false);
+    m_openHistoryJobLink->setEnabled(false);
+    m_ciHistoryMessage->setText(tr("Repository workflow runs may not belong to the selected Pull Request."));
+}
+
+void GitHubPullRequestsPanel::loadCurrentTab()
+{
+    if (!m_connected) return;
+    const int tab = m_detailTabs->currentIndex();
+    if (tab == CIHistory) {
+        const auto repository = selectedRepository();
+        if (!repository || m_ciHistoryPage != 0) return;
+        m_ciHistoryPage = 1;
+        m_ciHistoryMessage->setText(tr("Loading recent repository workflow runs…"));
+        m_service.loadWorkflowHistory(*repository, m_ciHistoryPage);
+        return;
+    }
+    if (!m_selectedPullRequest || tab == Overview) return;
+
+    Section section;
+    if (tab == Files) section = Section::Files;
+    else if (tab == Reviews) section = Section::Reviews;
+    else if (tab == Checks) section = Section::Checks;
+    else return;
+    if (m_requestedSections.contains(section)) return;
+    m_requestedSections.insert(section);
+    auto* label = section == Section::Files ? m_filesStatus
+        : section == Section::Reviews ? m_reviewsStatus : m_checksStatus;
+    showStatus(label, section == Section::Files ? tr("Loading changed files…")
+        : section == Section::Reviews ? tr("Loading reviews and comments…") : tr("Loading checks and workflow runs…"));
+    m_service.loadPullRequestSection(section);
+}
+
+void GitHubPullRequestsPanel::renderOverview(const application::github::GitHubPullRequest& pr)
+{
+    for (auto* label : {m_filesStatus, m_reviewsStatus, m_checksStatus}) showStatus(label, {});
     m_detailHeading->setText(tr("#%1 · %2").arg(pr.number).arg(pr.title));
     m_openOnGitHub->setEnabled(trustedGitHubWebUrl(pr.htmlUrl));
     m_linkTask->setEnabled(m_planner && !workspaceKey().isEmpty());
@@ -825,7 +971,6 @@ void GitHubPullRequestsPanel::renderDetails(const application::github::GitHubPul
         .arg(pr.additions).arg(pr.deletions).arg(pr.changedFiles)
         .arg(dateText(pr.createdAtUtc), dateText(pr.updatedAtUtc));
     if (pr.merged) summary += tr("Merged\n\n");
-    if (!details.partialErrors.isEmpty()) summary += tr("Some sections are unavailable: %1\n\n").arg(details.partialErrors.join(QStringLiteral(" · ")));
     summary += tr("Head commit: %1\n\nBase commit: %2\n\nMerge state: %3\n\n")
         .arg(pr.headSha, pr.baseSha, pr.mergeableState.isEmpty() ? tr("unknown") : pr.mergeableState);
     summary += pr.body;
@@ -845,93 +990,113 @@ void GitHubPullRequestsPanel::renderDetails(const application::github::GitHubPul
         m_linkedTasks->setCurrentRow(0);
         m_openLinkedTask->setEnabled(true);
     }
-
-    m_files->clear();
-    m_filePatch->clear();
-    for (const auto& file : details.files) {
-        auto* item = new QListWidgetItem(tr("%1  ·  %2  +%3/−%4")
-            .arg(file.status, file.path).arg(file.additions).arg(file.deletions), m_files);
-        item->setData(Qt::UserRole, file.patchUnavailable ? QString{} : file.patch);
-    }
-    m_reviews->clear();
-    m_reviewBody->setSourceText(QString{});
-    for (const auto& review : details.reviews) {
-        auto* item = new QListWidgetItem(tr("%1 — %2 — %3")
-            .arg(review.reviewer.isEmpty() ? tr("Unknown reviewer") : review.reviewer,
-                 review.state, dateText(review.submittedAtUtc)), m_reviews);
-        item->setData(Qt::UserRole, review.body);
-    }
-    for (const auto& comment : details.comments) {
-        auto* item = new QListWidgetItem(tr("Comment — %1 — %2")
-            .arg(comment.author.isEmpty() ? tr("Unknown author") : comment.author,
-                 dateText(comment.createdAtUtc)), m_reviews);
-        item->setData(Qt::UserRole, comment.body);
-    }
-    m_checks->clear();
-    m_checkDetails->clear();
-    for (const auto& check : details.checks) {
-        const QString text = application::github::checkRunStatusText(check.status, check.conclusion);
-        auto* item = new QListWidgetItem(tr("Check: %1 — %2 (%3)")
-            .arg(check.name, check.status, check.conclusion.isEmpty() ? tr("no conclusion") : check.conclusion), m_checks);
-        item->setData(Qt::UserRole, tr("State: %1\nConclusion: %2\nCommit: %3\nStarted: %4\nCompleted: %5\nDuration: %6")
-            .arg(check.status, check.conclusion.isEmpty() ? tr("unknown") : check.conclusion, check.headSha,
-                 dateText(check.startedAtUtc), dateText(check.completedAtUtc), elapsedText(check.startedAtUtc, check.completedAtUtc)));
-        item->setToolTip(text);
-    }
-    for (const auto& run : details.workflowRuns) {
-        auto* item = new QListWidgetItem(tr("Actions: %1 — %2 (%3)")
-            .arg(run.name, run.status, run.conclusion.isEmpty() ? tr("no conclusion") : run.conclusion), m_checks);
-        item->setData(Qt::UserRole, tr("Workflow: %1\nState: %2\nConclusion: %3\nCommit: %4\nStarted: %5\nUpdated: %6\nDuration: %7\nRun ID: %8")
-            .arg(run.name, run.status, run.conclusion.isEmpty() ? tr("unknown") : run.conclusion, run.headSha,
-                 dateText(run.startedAtUtc), dateText(run.completedAtUtc), elapsedText(run.startedAtUtc, run.completedAtUtc))
-            .arg(run.id));
-        item->setData(Qt::UserRole + 1, run.id);
-        item->setData(Qt::UserRole + 2, run.htmlUrl);
-    }
-    for (const auto& job : details.failedJobs) {
-        auto* item = new QListWidgetItem(tr("Failed job: %1").arg(job.name), m_checks);
-        QStringList steps;
-        for (const auto& step : job.failedSteps) steps << tr("Failed step: %1").arg(step);
-        item->setData(Qt::UserRole, tr("Job: %1\nConclusion: %2\nStarted: %3\nCompleted: %4\n%5")
-            .arg(job.name, job.conclusion, dateText(job.startedAtUtc), dateText(job.completedAtUtc), steps.join(QLatin1Char('\n'))));
-        item->setData(Qt::UserRole + 2, job.htmlUrl);
-        item->setData(Qt::UserRole + 3, job.id);
-    }
-    if (m_checks->count() == 0) m_checks->addItem(tr("No check runs or workflow runs were returned for this commit."));
-    if (m_files->count() == 0) m_files->addItem(tr("No changed-file details were returned."));
-    if (m_reviews->count() == 0) m_reviews->addItem(tr("No review or discussion information was returned."));
 }
 
-void GitHubPullRequestsPanel::updateSelectedStatus(const application::github::GitHubPullRequestDetails& details)
+void GitHubPullRequestsPanel::renderSection(Section section, const SectionData& data)
 {
-    QString reviewStatus = tr("Review pending");
-    bool approved = false;
-    for (const auto& review : details.reviews) {
-        if (review.state == QStringLiteral("CHANGES_REQUESTED")) { reviewStatus = tr("Changes requested"); break; }
-        if (review.state == QStringLiteral("APPROVED")) approved = true;
+    const QString error = data.partialErrors.join(QLatin1Char('\n'));
+    switch (section) {
+    case Section::Files:
+        for (const auto& file : data.files) {
+            auto* item = new QListWidgetItem(tr("%1  ·  %2  +%3/−%4")
+                .arg(file.status, file.path).arg(file.additions).arg(file.deletions), m_files);
+            item->setData(Qt::UserRole, file.patchUnavailable ? QString{} : file.patch);
+        }
+        showStatus(m_filesStatus, !error.isEmpty() ? error
+            : m_files->count() == 0 ? tr("No changed-file details were returned.") : QString{});
+        break;
+    case Section::Reviews:
+        for (const auto& review : data.reviews) {
+            auto* item = new QListWidgetItem(tr("%1 — %2 — %3")
+                .arg(review.reviewer.isEmpty() ? tr("Unknown reviewer") : review.reviewer,
+                     review.state, dateText(review.submittedAtUtc)), m_reviews);
+            item->setData(Qt::UserRole, review.body);
+        }
+        for (const auto& comment : data.comments) {
+            auto* item = new QListWidgetItem(tr("Comment — %1 — %2")
+                .arg(comment.author.isEmpty() ? tr("Unknown author") : comment.author,
+                     dateText(comment.createdAtUtc)), m_reviews);
+            item->setData(Qt::UserRole, comment.body);
+        }
+        showStatus(m_reviewsStatus, !error.isEmpty() ? error
+            : m_reviews->count() == 0 ? tr("No review or discussion information was returned.") : QString{});
+        break;
+    case Section::Checks:
+        for (const auto& check : data.checks) {
+            const QString text = application::github::checkRunStatusText(check.status, check.conclusion);
+            auto* item = new QListWidgetItem(tr("Check: %1 — %2 (%3)")
+                .arg(check.name, check.status, check.conclusion.isEmpty() ? tr("no conclusion") : check.conclusion), m_checks);
+            item->setData(Qt::UserRole, tr("State: %1\nConclusion: %2\nCommit: %3\nStarted: %4\nCompleted: %5\nDuration: %6")
+                .arg(check.status, check.conclusion.isEmpty() ? tr("unknown") : check.conclusion, check.headSha,
+                     dateText(check.startedAtUtc), dateText(check.completedAtUtc), elapsedText(check.startedAtUtc, check.completedAtUtc)));
+            item->setToolTip(text);
+        }
+        for (const auto& run : data.workflowRuns) {
+            auto* item = new QListWidgetItem(tr("Actions: %1 — %2 (%3)")
+                .arg(run.name, run.status, run.conclusion.isEmpty() ? tr("no conclusion") : run.conclusion), m_checks);
+            item->setData(Qt::UserRole, tr("Workflow: %1\nState: %2\nConclusion: %3\nCommit: %4\nStarted: %5\nUpdated: %6\nDuration: %7\nRun ID: %8")
+                .arg(run.name, run.status, run.conclusion.isEmpty() ? tr("unknown") : run.conclusion, run.headSha,
+                     dateText(run.startedAtUtc), dateText(run.completedAtUtc), elapsedText(run.startedAtUtc, run.completedAtUtc))
+                .arg(run.id));
+            item->setData(Qt::UserRole + 1, run.id);
+            item->setData(Qt::UserRole + 2, run.htmlUrl);
+        }
+        showStatus(m_checksStatus, !error.isEmpty() ? error
+            : m_checks->count() == 0 ? tr("No check runs or workflow runs were returned for this commit.") : QString{});
+        break;
     }
-    if (reviewStatus == tr("Review pending") && approved) reviewStatus = tr("Approved");
-    QString checkStatus = tr("Unknown");
-    bool failed = false, inProgress = false, success = false;
-    const auto accumulate = [&failed, &inProgress, &success](const QString& status, const QString& conclusion) {
-        const QString text = application::github::checkRunStatusText(status, conclusion);
-        failed = failed || text == QObject::tr("Failure");
-        inProgress = inProgress || text == QObject::tr("In progress") || text == QObject::tr("Queued")
-            || text == QObject::tr("Pending");
-        success = success || text == QObject::tr("Success");
-    };
-    for (const auto& check : details.checks) accumulate(check.status, check.conclusion);
-    for (const auto& run : details.workflowRuns) accumulate(run.status, run.conclusion);
-    if (failed) checkStatus = tr("Failure");
-    else if (inProgress) checkStatus = tr("In progress");
-    else if (success) checkStatus = tr("Success");
+}
+
+void GitHubPullRequestsPanel::updateCheckSelection()
+{
+    const auto* job = m_runJobs->currentItem();
+    const auto* item = job ? job : m_checks->currentItem();
+    m_checkLogJobId = job ? job->data(Qt::UserRole + 3).toLongLong() : 0;
+    m_loadJobLogs->setEnabled(m_checkLogJobId > 0);
+    m_openCheckLink->setEnabled(item && trustedGitHubWebUrl(item->data(Qt::UserRole + 2).toString()));
+    m_checkDetails->setPlainText(item ? item->data(Qt::UserRole).toString() : QString{});
+}
+
+void GitHubPullRequestsPanel::updateSelectedStatus(Section section, const SectionData& data)
+{
+    if (section == Section::Reviews && data.reviewsAvailable) {
+        m_reviewStatus = tr("Review pending");
+        for (const auto& review : data.reviews) {
+            if (review.state == QStringLiteral("CHANGES_REQUESTED")) {
+                m_reviewStatus = tr("Changes requested");
+                break;
+            }
+            if (review.state == QStringLiteral("APPROVED")) m_reviewStatus = tr("Approved");
+        }
+    }
+    if (section == Section::Checks) {
+        bool failed = false, inProgress = false, success = false;
+        const auto accumulate = [&failed, &inProgress, &success](const QString& status, const QString& conclusion) {
+            const QString text = application::github::checkRunStatusText(status, conclusion);
+            failed = failed || text == QObject::tr("Failure");
+            inProgress = inProgress || text == QObject::tr("In progress") || text == QObject::tr("Queued")
+                || text == QObject::tr("Pending");
+            success = success || text == QObject::tr("Success");
+        };
+        for (const auto& check : data.checks) accumulate(check.status, check.conclusion);
+        for (const auto& run : data.workflowRuns) accumulate(run.status, run.conclusion);
+        if (failed) m_checkStatus = tr("Failure");
+        else if (inProgress) m_checkStatus = tr("In progress");
+        else if (success && data.partialErrors.isEmpty()) m_checkStatus = tr("Success");
+    }
+    applySelectedStatus();
+}
+
+void GitHubPullRequestsPanel::applySelectedStatus()
+{
     for (int row = 0; row < m_table->rowCount(); ++row) {
         auto* number = m_table->item(row, 0);
-        if (number && number->data(Qt::UserRole).toInt() == details.pullRequest.number) {
-            setStatusItem(m_table->item(row, 5), reviewStatus);
-            setStatusItem(m_table->item(row, 6), checkStatus);
-            break;
-        }
+        if (!number || number->data(Qt::UserRole).toInt() != m_selectedNumber) continue;
+        auto* review = m_table->item(row, 5);
+        auto* checks = m_table->item(row, 6);
+        setStatusItem(review, m_reviewStatus.isEmpty() ? tr("Unknown") : m_reviewStatus);
+        setStatusItem(checks, m_checkStatus.isEmpty() ? tr("Unknown") : m_checkStatus);
+        break;
     }
 }
 
@@ -963,10 +1128,9 @@ void GitHubPullRequestsPanel::filterRows()
 void GitHubPullRequestsPanel::linkToPlannerTask()
 {
     if (!m_planner || workspaceKey().isEmpty()) return;
-    const auto selected = std::find_if(m_pullRequests.cbegin(), m_pullRequests.cend(), [this](const auto& pr) {
-        return pr.number == m_selectedNumber;
-    });
-    if (selected == m_pullRequests.cend() || !trustedGitHubWebUrl(selected->htmlUrl)) return;
+    if (!m_selectedPullRequest || !trustedGitHubWebUrl(m_selectedPullRequest->htmlUrl)) return;
+    const QString url = m_selectedPullRequest->htmlUrl;
+    const QString workspace = workspaceKey();
     auto tasks = m_planner->listTasks(workspaceKey(), {});
     if (!tasks) {
         QMessageBox::warning(this, tr("Planner task unavailable"), tasks.error().userMessage);
@@ -987,7 +1151,8 @@ void GitHubPullRequestsPanel::linkToPlannerTask()
     if (selectedIndex < 0 || selectedIndex >= tasks.value().size()) return;
     const int index = static_cast<int>(selectedIndex);
     auto task = tasks.value().at(index);
-    task.githubPullRequestUrl = selected->htmlUrl;
+    if (workspace != workspaceKey() || !m_selectedPullRequest || m_selectedPullRequest->htmlUrl != url) return;
+    task.githubPullRequestUrl = url;
     const auto updated = m_planner->updateTask(std::move(task), tasks.value().at(index).revision);
     if (!updated) QMessageBox::warning(this, tr("Could not link Pull Request"), updated.error().userMessage);
     else {

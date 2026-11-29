@@ -48,6 +48,11 @@ bool CodexWireContract::setProfile(const QString& adapter, const QString& diagno
     return !m_contracts.isEmpty() && !m_definitions.isEmpty();
 }
 bool CodexWireContract::contains(const QString& contract) const { return m_contracts.contains(contract); }
+const QStringList& CodexWireContract::textThreadItemTypes()
+{
+    static const QStringList types{"agentMessage", "userMessage", "reasoning", "plan", "contextCompaction"};
+    return types;
+}
 bool CodexWireContract::acceptsDefinition(const QString& definition, const QJsonValue& value) const
 {
     int budget = 100000;
@@ -73,6 +78,15 @@ bool CodexWireContract::validate(const QJsonValue& schema, const QJsonValue& val
     for (auto it = node.begin(); it != node.end(); ++it) if (!supported.contains(it.key())) return false;
     const auto ref = node.value("$ref").toString();
     if (!ref.isEmpty()) {
+        if (informationalExtras && ref == "#/definitions/CodexErrorInfo" && value.isObject()) return true;
+        if (informationalExtras && (ref == "#/definitions/PlanType" || ref == "#/definitions/AuthMode"
+            || ref == "#/definitions/HookEventName" || ref == "#/definitions/CodexErrorInfo"))
+            return value.isString() && !value.toString().isEmpty() && value.toString().size() <= 128;
+        if (informationalExtras && ref == "#/definitions/Account" && value.isObject()) {
+            const auto type = value.toObject().value("type").toString();
+            // Only the ChatGPT variant can establish an account scope.
+            if (!type.isEmpty() && type != "chatgpt" && type != "apiKey") return type.size() <= 128;
+        }
         const auto prefix = QStringLiteral("#/definitions/");
         if (!ref.startsWith(prefix) || !m_definitions.contains(ref.mid(prefix.size()))
             || !validate(m_definitions.value(ref.mid(prefix.size())), value, depth + 1, budget, informationalExtras)) return false;

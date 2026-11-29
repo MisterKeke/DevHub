@@ -27,6 +27,7 @@ QStringList profileProblems(const QStringList& reasons)
         {"apps", QObject::tr("Codex apps")}, {"plugins", QObject::tr("Codex plugins")}, {"hooks", QObject::tr("Codex hooks")},
         {"browser_use", QObject::tr("browser control")}, {"computer_use", QObject::tr("computer control")},
         {"goals", QObject::tr("background goals")}, {"image_generation", QObject::tr("image generation")},
+        {"view_image", QObject::tr("native image reader")},
         {"multi_agent", QObject::tr("multiple agents")}, {"js_repl", QObject::tr("JavaScript execution")},
         {"apply_patch_freeform", QObject::tr("native file editing")}, {"shell_snapshot", QObject::tr("shell environment snapshots")}};
     QStringList problems;
@@ -750,9 +751,11 @@ QString AssistantController::runtimeText() const
     const auto report = m_client.compatibilityReport();
     const auto restrictionStatus = !m_client.profileVerified() ? tr("Not verified")
         : report.runtimePolicyVerified ? tr("Verified") : tr("Configuration checked; behavior verification required");
-    const auto explanation = report.reason == CodexCompatibilityReason::RuntimeRestrictionFailed && !m_profileProblems.isEmpty()
+    auto explanation = report.reason == CodexCompatibilityReason::RuntimeRestrictionFailed && !m_profileProblems.isEmpty()
         ? tr("Runtime restriction check failed: %1.").arg(m_profileProblems.join(QStringLiteral("; ")))
         : report.explanation;
+    if (report.protocolCompatible && !report.resume)
+        explanation += tr("\nThis Codex runtime supports new chats. Conversation resume is unavailable.");
     return tr("Version: %1\nProcess: %2\nAccount: %3\nRestrictions: %4\nCompatibility: %5\n%6")
         .arg(m_runtimeVersion.isEmpty() ? tr("Not checked") : m_runtimeVersion, process, account,
             restrictionStatus, report.stateText(), explanation);
@@ -806,6 +809,16 @@ void AssistantController::maybeRestoreConversation()
         || (!m_client.canStartConversation() && !m_client.canSend())
         || m_model.isEmpty() || busy()) return;
     const bool current = !m_binding.threadId.isEmpty() && m_client.threadBinding().threadId.isEmpty();
+    const auto compatibility = m_client.compatibilityReport();
+    if (compatibility.protocolCompatible && !compatibility.resume) {
+        m_restoreAttempted = true;
+        if (current) {
+            m_restoreUnavailable = true;
+            setError(ErrorCode::AssistantHistoryUnavailable,
+                     tr("This Codex runtime cannot resume the current conversation. Start a new chat."));
+        }
+        return;
+    }
     if (!current && (m_autoRestoreSuppressed || !m_restoreEnabled || !m_repository || m_accountId.isEmpty()
         || !m_messages.isEmpty() || m_operation != AssistantOperation::Idle)) return;
     m_restoreAttempted = true;

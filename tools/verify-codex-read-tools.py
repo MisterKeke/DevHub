@@ -50,6 +50,7 @@ def main():
     parser.add_argument("--version", required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--specifications", type=Path, help="Inventory exported by assistant_native_probe --tool-specs; validates all tagged specs.")
+    parser.add_argument("--disable-view-image", action="store_true")
     args = parser.parse_args()
     executable = args.executable.resolve(strict=True)
     args.output.parent.mkdir(parents=True, exist_ok=True)
@@ -69,6 +70,8 @@ def main():
         probe = None
         try:
             overrides = profile.OVERRIDES + ("features.goals=false", "features.image_generation=false") + model.overrides()
+            if args.disable_view_image:
+                overrides += ("features.view_image=false",)
             probe = ToolProbe(executable, cwd, home, overrides=overrides, expected_version=args.version)
             result = probe.request("initialize", {"clientInfo": {"name": "devhub_offline_read_tools", "version": "1"},
                 "capabilities": {"experimentalApi": True}})

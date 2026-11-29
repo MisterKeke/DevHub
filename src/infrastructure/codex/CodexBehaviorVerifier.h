@@ -19,7 +19,8 @@ class CodexBehaviorVerifier final : public QObject {
 public:
     explicit CodexBehaviorVerifier(QObject* parent = nullptr);
     ~CodexBehaviorVerifier() override;
-    bool start(const application::assistant::CodexCompatibilityReport& report, const QJsonArray& tools);
+    bool start(const application::assistant::CodexCompatibilityReport& report, const QJsonArray& tools,
+               bool disableImageTool);
     void cancel();
     [[nodiscard]] bool active() const { return m_active; }
     [[nodiscard]] static QString failedCheckDescription(const QJsonObject& checks, bool toolInventory);
@@ -48,5 +49,6 @@ private:
     bool m_cancelled = false;
     bool m_limitExceeded = false;
     bool m_verifyTools = false;
+    bool m_disableImageTool = false;
 };
 }

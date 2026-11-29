@@ -35,7 +35,6 @@ QJsonObject dynamicToolFailure(const QString& code)
 QByteArray idKey(const QJsonValue& id) { return QJsonDocument(QJsonArray{id}).toJson(QJsonDocument::Compact); }
 bool stringId(const QString& id) { return !id.isEmpty() && id.size() <= 512; }
 bool terminal(CodexTurnStatus status) { return status != CodexTurnStatus::InProgress; }
-bool safeTextItem(const QString& type) { return type == "agentMessage" || type == "userMessage" || type == "reasoning" || type == "plan" || type == "contextCompaction"; }
 QString behaviorEvidenceKey(const CodexCompatibilityReport& report)
 {
     return CodexBehaviorVerifier::evidenceIdentity(report);
@@ -211,8 +210,13 @@ Result<void> CodexClient::launch(const CodexLaunchSpec& spec)
     if (memory) {
         m_compatibility.adapter = adapter; m_compatibility.reportedVersion = spec.executable.version;
         m_compatibility.protocolCompatible = true; m_compatibility.evidence = {"in-memory-fixture-only"};
+        m_compatibility.resume = !spec.executable.compatibility.protocolCompatible
+            || spec.executable.compatibility.resume;
     }
+    m_automaticVerificationAttempted = false;
     m_runtimeInventoriesVerified = memory; m_inventoryReplies.clear(); m_inventoryFailure.clear(); m_mcpInventory.reset();
+    m_imageToolAdvertised = false;
+    m_featureInventory = {}; m_featureCursors.clear();
     m_generation = spec.processGeneration; m_active = true; m_initialized = false; m_profileVerified = false;
     const auto oldConfigurationWatches = m_configurationWatcher.files() + m_configurationWatcher.directories();
     if (!oldConfigurationWatches.isEmpty()) m_configurationWatcher.removePaths(oldConfigurationWatches);
@@ -267,6 +271,7 @@ bool CodexClient::verifyCompatibility()
     if (!m_active || !m_initialized || !m_profileVerified || m_behaviorVerifier.active() || !m_transport
         || m_transport->kind() != CodexTransportKind::NativeProcess || !m_turnId.isEmpty()
         || !m_pending.isEmpty() || m_login || m_accountRefreshPending) return false;
+    m_automaticVerificationAttempted = true;
     m_sessionBehaviorEvidence.remove(behaviorEvidenceKey(m_compatibility));
     CodexBehaviorVerifier::forgetCachedEvidence(m_compatibility);
     m_compatibility.runtimePolicyVerified = false;
@@ -276,7 +281,8 @@ bool CodexClient::verifyCompatibility()
     m_compatibility.verificationInProgress = true;
     m_compatibility.explanation = "Verifying restrictions with isolated synthetic local checks…";
     emit compatibilityChanged(m_compatibility);
-    const bool started = m_behaviorVerifier.start(m_compatibility, m_dynamicToolSpecifications);
+    const bool started = m_behaviorVerifier.start(m_compatibility, m_dynamicToolSpecifications,
+                                                   m_launchArguments.contains("features.view_image=false"));
     if (!started) {
         m_compatibility.verificationInProgress = false;
         m_compatibility.explanation = "Offline verification requires native Python 3 on PATH and an unchanged inspected executable.";
@@ -349,13 +355,15 @@ Result<void> CodexClient::verifyRuntime()
     m_compatibility.state = CodexCompatibilityState::VerificationRequired;
     if (m_transport->kind() != CodexTransportKind::InMemoryTest) {
         m_runtimeInventoriesVerified = false; m_inventoryReplies.clear(); m_inventoryFailure.clear();
+        m_imageToolAdvertised = false;
+        m_featureInventory = {}; m_featureCursors.clear();
     }
     const auto config = request(Operation::Config, QJsonObject{{"includeLayers", true}, {"cwd", m_scratch}});
     if (!config) return Result<void>::failure(config.error());
     const auto requirements = request(Operation::Requirements, QJsonValue(QJsonValue::Null));
     if (!requirements) return Result<void>::failure(requirements.error());
     if (m_transport->kind() != CodexTransportKind::InMemoryTest) {
-        const auto features = request(Operation::Features, QJsonObject{{"limit", 200}});
+        const auto features = request(Operation::Features, QJsonObject{{"limit", CodexRuntimeProfile::featurePageSize}});
         const auto hooks = request(Operation::Hooks, QJsonObject{{"cwds", QJsonArray{m_scratch}}});
         const auto mcp = request(Operation::Mcp, QJsonObject{{"limit", 100}});
         const auto plugins = request(Operation::Plugins, QJsonObject{{"cwds", QJsonArray{m_scratch}}});
@@ -387,7 +395,8 @@ Result<qint64> CodexClient::startThread(const QString& model)
 }
 Result<qint64> CodexClient::resumeThread(const CodexThreadBinding& binding)
 {
-    if (!bindingMatches(binding) || (m_transport->kind() != CodexTransportKind::InMemoryTest && !liveInferenceGateOpen())
+    if (!m_compatibility.resume || !bindingMatches(binding)
+        || (m_transport->kind() != CodexTransportKind::InMemoryTest && !liveInferenceGateOpen())
         || m_uncertain || !m_turnId.isEmpty() || hasPending(Operation::TurnStart)
         || hasPending(Operation::ThreadStart) || hasPending(Operation::ThreadRead) || hasPending(Operation::Account)
         || m_login || hasPending(Operation::LoginStart)) return Result<qint64>::failure(denied());
@@ -460,7 +469,13 @@ void CodexClient::receive(const QJsonObject& object, quint64 generation)
     if (object.contains("method")) {
         if (object.contains("id")) serverRequest(object);
         else notification(object);
-    } else response(object);
+    } else {
+        response(object);
+        if (generation == m_generation && !m_automaticVerificationAttempted
+            && !m_compatibility.runtimePolicyVerified && m_account.mode == CodexAccountMode::ChatGpt
+            && m_account.requiresOpenaiAuth && !m_account.identityFingerprint.isEmpty())
+            verifyCompatibility();
+    }
 }
 bool CodexClient::scopeMessage(const QJsonObject& object) const
 {
@@ -599,8 +614,38 @@ bool CodexClient::decodeResult(qint64, const Pending& pending, const QJsonObject
         // MCP entries need the effective config to distinguish disabled entries
         // from active servers. Replies can arrive in either order.
         if (pending.operation == Operation::Mcp) m_mcpInventory = result;
-        const auto reasons = pending.operation == Operation::Mcp ? QStringList{}
-            : CodexRuntimeProfile::inventoryRejectionReasons(method(pending.operation), result);
+        auto inventory = result;
+        QStringList reasons;
+        if (pending.operation == Operation::Features) {
+            const auto page = result.value("data").toArray();
+            const auto cursor = result.value("nextCursor").toString();
+            constexpr int maximumContinuationPages = 3;
+            if (page.size() > CodexRuntimeProfile::featurePageSize
+                || page.size() + m_featureInventory.size() > CodexRuntimeProfile::featureInventoryLimit
+                || (!cursor.isEmpty() && (page.isEmpty() || cursor.size() > 2048
+                    || m_featureCursors.contains(cursor) || m_featureCursors.size() >= maximumContinuationPages))) {
+                reasons << "feature-inventory-incomplete";
+            } else {
+                for (const auto& value : page) {
+                    const auto feature = value.toObject();
+                    m_featureInventory.append(QJsonObject{{"name", feature.value("name")},
+                        {"enabled", feature.value("enabled")}, {"stage", feature.value("stage")}});
+                }
+                if (!cursor.isEmpty()) {
+                    m_featureCursors.insert(cursor);
+                    if (request(Operation::Features, QJsonObject{{"limit", CodexRuntimeProfile::featurePageSize},
+                                                                 {"cursor", cursor}})) return true;
+                    reasons << "feature-inventory-incomplete";
+                }
+            }
+            m_imageToolAdvertised = std::any_of(m_featureInventory.cbegin(), m_featureInventory.cend(), [](const auto& feature) {
+                return feature.toObject().value("name") == "view_image";
+            });
+            inventory = {{"data", std::exchange(m_featureInventory, {})}};
+            m_featureCursors.clear();
+        }
+        if (pending.operation != Operation::Mcp && reasons.isEmpty())
+            reasons = CodexRuntimeProfile::inventoryRejectionReasons(method(pending.operation), inventory);
         if (!reasons.isEmpty()) {
             auto failures = m_inventoryFailure.split(';', Qt::SkipEmptyParts);
             failures.append(reasons); failures.removeDuplicates();
@@ -671,21 +716,27 @@ void CodexClient::finishProfileCheck()
 {
     if (!m_config || !m_requirements) return;
     auto reasons = CodexRuntimeProfile::rejectionReasons(*m_config, *m_requirements);
-    // Config conflicts (including the bounded inherited-MCP relaunch) are
-    // actionable immediately. Success waits for all inventories as well.
-    if (reasons.isEmpty() && !m_runtimeInventoriesVerified && m_inventoryReplies.size() < 4) return;
+    // Collect all inventory evidence before choosing a single restricted relaunch.
+    if (!m_runtimeInventoriesVerified && m_inventoryReplies.size() < 4) return;
     if (!m_inventoryFailure.isEmpty()) reasons << m_inventoryFailure.split(';', Qt::SkipEmptyParts);
     if (m_mcpInventory) reasons << CodexRuntimeProfile::inventoryRejectionReasons("mcpServerStatus/list", *m_mcpInventory, *m_config);
     QStringList restrictedArguments;
-    // Discover names through the supported RPC, never by reading config/auth
-    // files. Do not create a thread until the relaunched effective config passes.
-    const bool onlyInheritedMcp = reasons.contains("inherited-mcp-enabled")
-        && std::all_of(reasons.cbegin(), reasons.cend(), [](const QString& reason) {
-            return reason == "inherited-mcp-enabled" || reason == "inherited-mcp-active";
+    const auto config = m_config->value("config").toObject();
+    const bool imageOverride = m_launchArguments.contains("features.view_image=false");
+    const auto imageSetting = config.value("features").toObject().value("view_image");
+    if (m_imageToolAdvertised && (!imageOverride || imageSetting != false))
+        reasons << "feature-not-disabled:view_image";
+    if (imageOverride && !m_imageToolAdvertised) reasons << "feature-inventory-unverified";
+    const bool disableImageTool = m_imageToolAdvertised && !imageOverride;
+    const bool disableServers = reasons.contains("inherited-mcp-enabled");
+    const bool canRestrictLaunch = (disableServers || disableImageTool)
+        && std::all_of(reasons.cbegin(), reasons.cend(), [&](const QString& reason) {
+            return (disableServers && (reason == "inherited-mcp-enabled" || reason == "inherited-mcp-active"))
+                || (disableImageTool && (reason == "feature-not-disabled:view_image" || reason == "native-feature-enabled:view_image"));
         });
-    if (onlyInheritedMcp) {
-        const auto servers = m_config->value("config").toObject().value("mcp_servers").toObject();
-        const auto arguments = CodexRuntimeProfile::launchArguments(servers.keys());
+    if (canRestrictLaunch) {
+        const auto arguments = CodexRuntimeProfile::launchArguments(config.value("mcp_servers").toObject().keys(),
+                                                                   m_imageToolAdvertised || imageOverride);
         if (arguments && arguments.value() != m_launchArguments) restrictedArguments = arguments.value();
     }
     const auto configurationIdentity = CodexSchemaSurface::identity(QJsonObject{{"config", *m_config}, {"requirements", *m_requirements},
@@ -773,7 +824,7 @@ bool CodexClient::decodeItem(const QJsonObject& value, const QString& threadId, 
             if (specification.toObject().value("name").toString() == name) return true;
         return false;
     }
-    if (!safeTextItem(item.type)) return false;
+    if (!CodexWireContract::textThreadItemTypes().contains(item.type)) return false;
     if (item.type == "agentMessage" || item.type == "plan") item.text = value.value("text").toString();
     if (item.type == "userMessage") {
         for (const auto& input : value.value("content").toArray()) {

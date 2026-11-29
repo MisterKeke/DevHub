@@ -3,6 +3,7 @@
 #include "../../application/github/GitHubTypes.h"
 
 #include <QWidget>
+#include <QSet>
 #include <QUuid>
 #include <optional>
 #include <QVector>
@@ -44,9 +45,17 @@ signals:
 private:
     void loadPage(int page);
     void loadDetails(int number);
-    void renderDetails(const application::github::GitHubPullRequestDetails& details);
+    void clearDetails();
+    void clearHistory();
+    void loadCurrentTab();
+    void renderOverview(const application::github::GitHubPullRequest& pullRequest);
+    void renderSection(application::github::GitHubPullRequestSection section,
+                       const application::github::GitHubPullRequestSectionData& data);
+    void updateCheckSelection();
+    void applySelectedStatus();
     void filterRows();
-    void updateSelectedStatus(const application::github::GitHubPullRequestDetails& details);
+    void updateSelectedStatus(application::github::GitHubPullRequestSection section,
+                              const application::github::GitHubPullRequestSectionData& data);
     void linkToPlannerTask();
     void notifyMonitorTarget();
     void updateSummary();
@@ -73,11 +82,16 @@ private:
     QLabel* m_detailHeading = nullptr;
     QTabWidget* m_detailTabs = nullptr;
     presentation::widgets::SafeMarkdownBrowser* m_overview = nullptr;
+    QLabel* m_filesStatus = nullptr;
     QListWidget* m_files = nullptr;
     QPlainTextEdit* m_filePatch = nullptr;
+    QLabel* m_reviewsStatus = nullptr;
     QListWidget* m_reviews = nullptr;
     presentation::widgets::SafeMarkdownBrowser* m_reviewBody = nullptr;
+    QLabel* m_checksStatus = nullptr;
     QListWidget* m_checks = nullptr;
+    QLabel* m_runJobsStatus = nullptr;
+    QListWidget* m_runJobs = nullptr;
     QPlainTextEdit* m_checkDetails = nullptr;
     QPushButton* m_loadJobLogs = nullptr;
     QPushButton* m_openCheckLink = nullptr;
@@ -91,15 +105,20 @@ private:
     int m_ciHistoryPage = 0;
     bool m_ciHistoryHasMore = false;
     qint64 m_currentHistoryRunId = 0;
+    qint64 m_currentCheckRunId = 0;
     qint64 m_checkLogJobId = 0;
     qint64 m_historyLogJobId = 0;
     int m_currentPage = 0;
     bool m_hasMore = false;
     int m_selectedNumber = 0;
+    std::optional<application::github::GitHubPullRequest> m_selectedPullRequest;
+    QSet<application::github::GitHubPullRequestSection> m_requestedSections;
+    QString m_reviewStatus;
+    QString m_checkStatus;
+    bool m_connected = false;
     QString m_localBranch;
     QListWidget* m_linkedTasks = nullptr;
     QPushButton* m_openLinkedTask = nullptr;
-    quint64 m_uiGeneration = 0;
 };
 
 } // namespace devhub::presentation::git

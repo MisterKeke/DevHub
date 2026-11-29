@@ -16,6 +16,7 @@ public:
     [[nodiscard]] bool accepts(const QString& contract, const QJsonValue& value) const;
     [[nodiscard]] bool acceptsDefinition(const QString& definition, const QJsonValue& value) const;
     [[nodiscard]] bool contains(const QString& contract) const;
+    [[nodiscard]] static const QStringList& textThreadItemTypes();
 private:
     [[nodiscard]] bool validate(const QJsonValue& schema, const QJsonValue& value, int depth, int& budget, bool informationalExtras = false) const;
     QJsonObject m_contracts;

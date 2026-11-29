@@ -2,6 +2,8 @@
 
 #include <QString>
 
+class QFile;
+
 namespace devhub::infrastructure::logs {
 
 struct FileIdentity final {
@@ -11,5 +13,6 @@ struct FileIdentity final {
 };
 
 [[nodiscard]] FileIdentity identifyFile(const QString& path);
+[[nodiscard]] FileIdentity identifyOpenFile(const QFile& file);
 
 } // namespace devhub::infrastructure::logs

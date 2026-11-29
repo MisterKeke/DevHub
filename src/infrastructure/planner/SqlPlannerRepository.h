@@ -16,6 +16,8 @@ class SqlPlannerRepository final : public application::planner::IPlannerReposito
     [[nodiscard]] shared::common::Result<domain::planner::PlannerTask>
     createTask(domain::planner::PlannerTask task) override;
     [[nodiscard]] shared::common::Result<domain::planner::PlannerTask>
+    saveTask(domain::planner::PlannerTask task, std::optional<qint64> expectedRevision) override;
+    [[nodiscard]] shared::common::Result<domain::planner::PlannerTask>
     createImportedTask(domain::planner::PlannerTask task, bool allowAdditionalCopy) override;
     [[nodiscard]] shared::common::Result<QHash<QString, int>>
     importedSourceTaskCounts(const QString& workspaceId, const QString& sourceProfileIdentity) override;
@@ -85,7 +87,27 @@ class SqlPlannerRepository final : public application::planner::IPlannerReposito
   private:
     [[nodiscard]] bool onOwnerThread() const;
     [[nodiscard]] shared::common::Result<domain::planner::PlannerTask>
-    createTaskImpl(domain::planner::PlannerTask task, bool allowAdditionalCopy);
+    createTaskImpl(const domain::planner::PlannerTask& task, bool allowAdditionalCopy);
+    [[nodiscard]] shared::common::Result<void>
+    insertTask(const domain::planner::PlannerTask& task, bool allowAdditionalCopy);
+    [[nodiscard]] shared::common::Result<void>
+    writeTaskFields(const domain::planner::PlannerTask& task, qint64 expectedRevision);
+    [[nodiscard]] shared::common::Result<void>
+    writeTags(const QString& workspaceId, const QString& taskId, const QStringList& tags);
+    [[nodiscard]] shared::common::Result<void>
+    insertSubtask(const QString& workspaceId, const QString& taskId,
+                  const domain::planner::PlannerSubtask& subtask);
+    [[nodiscard]] shared::common::Result<void>
+    writeSubtask(const QString& workspaceId, const QString& taskId,
+                 const domain::planner::PlannerSubtask& subtask);
+    [[nodiscard]] shared::common::Result<void>
+    deleteSubtask(const QString& workspaceId, const QString& taskId, const QString& subtaskId);
+    [[nodiscard]] shared::common::Result<void>
+    validateDependencies(const QString& workspaceId, const QString& taskId, const QStringList& dependencies);
+    [[nodiscard]] shared::common::Result<void>
+    insertDependency(const QString& workspaceId, const QString& taskId, const QString& dependsOnTaskId);
+    [[nodiscard]] shared::common::Result<void>
+    deleteDependency(const QString& workspaceId, const QString& taskId, const QString& dependsOnTaskId);
     database::InternalDatabaseManager &m_database;
     domain::account::AccountId m_accountId;
 };

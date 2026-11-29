@@ -396,7 +396,8 @@ private slots:
     void mcpInventoryAndConfigReplyOrder_data() {
         QTest::addColumn<bool>("inventoryFirst"); QTest::addColumn<QString>("variant");
         for (const bool first : {false, true}) for (const auto* variant : {
-            "disabled-null", "disabled-explicit", "enabled", "connected", "unknown", "unrelated-failure"})
+            "disabled-null", "disabled-explicit", "enabled", "image-and-mcp", "repeated-cursor",
+            "connected", "unknown", "unrelated-failure"})
             QTest::newRow(qPrintable(QString("%1-%2").arg(first ? "inventory-first" : "config-first", variant)))
                 << first << QString::fromLatin1(variant);
     }
@@ -410,8 +411,15 @@ private slots:
         QVERIFY(refresh); QVERIFY(!s.client.profileVerified());
         QSignalSpy checked(&s.client, &ICodexClient::profileChecked), retry(&s.client, &ICodexClient::restrictedLaunchRequired);
         auto config = safeConfig(); auto values = config.value("config").toObject();
-        const bool enabled = variant == "enabled" || variant == "unrelated-failure";
+        const bool imageTool = variant == "image-and-mcp";
+        const bool repeated = variant == "repeated-cursor";
+        const bool enabled = variant == "enabled" || variant == "unrelated-failure" || imageTool;
         values.insert("mcp_servers", QJsonObject{{"name.with.dots", QJsonObject{{"enabled", enabled}}}});
+        if (imageTool) {
+            auto flags = values.value("features").toObject();
+            flags.insert("view_image", true);
+            values.insert("features", flags);
+        }
         if (variant == "unrelated-failure") values.insert("notify", QJsonArray{"private-command"});
         config.insert("config", values);
         const auto replyConfig = [&] {
@@ -419,10 +427,27 @@ private slots:
         };
         const auto replyInventories = [&] {
             QJsonArray features;
+            QJsonObject imageFeature;
             const auto flags = values.value("features").toObject();
-            for (auto it = flags.begin(); it != flags.end(); ++it) features.append(QJsonObject{
-                {"name", it.key()}, {"enabled", false}, {"defaultEnabled", false}, {"stage", "stable"}});
-            s.reply("experimentalFeature/list", {{"data", features}, {"nextCursor", QJsonValue::Null}});
+            for (auto it = flags.begin(); it != flags.end(); ++it) {
+                const QJsonObject feature{{"name", it.key()}, {"enabled", it.value()},
+                    {"defaultEnabled", false}, {"stage", "stable"}};
+                if (it.key() == "view_image") imageFeature = feature;
+                else features.append(feature);
+            }
+            if (imageTool || repeated) {
+                const auto firstId = s.requestId("experimentalFeature/list");
+                s.reply("experimentalFeature/list", {{"data", features}, {"nextCursor", "page-2"}});
+                QVERIFY(s.requestId("experimentalFeature/list") != firstId);
+                QCOMPARE(s.transport.lastRequest("experimentalFeature/list").value("params").toObject().value("cursor"),
+                         QJsonValue("page-2"));
+                const auto secondId = s.requestId("experimentalFeature/list");
+                s.reply("experimentalFeature/list", {{"data", QJsonArray{imageTool ? imageFeature : features.first().toObject()}},
+                        {"nextCursor", repeated ? QJsonValue("page-2") : QJsonValue(QJsonValue::Null)}});
+                QCOMPARE(s.requestId("experimentalFeature/list"), secondId);
+            } else {
+                s.reply("experimentalFeature/list", {{"data", features}, {"nextCursor", QJsonValue::Null}});
+            }
             s.reply("hooks/list", {{"data", QJsonArray{}}});
             QJsonObject row{{"name", variant == "unknown" ? "unconfigured" : "name.with.dots"}, {"authStatus", "unsupported"},
                 {"runtimeStatus", QJsonValue::Null}, {"tools", QJsonObject{}}, {"resources", QJsonArray{}}, {"resourceTemplates", QJsonArray{}}};
@@ -437,13 +462,17 @@ private slots:
         QCOMPARE(checked.size(), 1);
         const bool accepted = variant.startsWith("disabled-");
         QCOMPARE(s.client.profileVerified(), accepted);
-        QCOMPARE(retry.size(), variant == "enabled" ? 1 : 0);
-        if (variant == "enabled") {
-            QVERIFY(retry.first().first().toStringList().contains("mcp_servers={\"name.with.dots\"={enabled=false}}"));
+        QCOMPARE(retry.size(), variant == "enabled" || imageTool ? 1 : 0);
+        if (variant == "enabled" || imageTool) {
+            const auto arguments = retry.first().first().toStringList();
+            QVERIFY(CodexRuntimeProfile::acceptsLaunch(arguments));
+            QCOMPARE(arguments.contains("features.view_image=false"), imageTool);
+            QVERIFY(arguments.contains("mcp_servers={\"name.with.dots\"={enabled=false}}"));
             QVERIFY(!s.client.canStartConversation());
         }
         if (variant == "unknown") QVERIFY(checked.first().at(1).toStringList().contains("mcp-inventory-unverified"));
         if (variant == "connected") QVERIFY(checked.first().at(1).toStringList().contains("inherited-mcp-active"));
+        if (repeated) QVERIFY(checked.first().at(1).toStringList().contains("feature-inventory-incomplete"));
     }
     void localSystemLayerAndLoginConstraints_data()
     {

@@ -155,7 +155,8 @@ CodexBehaviorVerifier::~CodexBehaviorVerifier()
     if (m_process.state() != QProcess::NotRunning) { m_process.kill(); m_process.waitForFinished(100); }
     if (m_directory && m_process.state() != QProcess::NotRunning) m_directory->setAutoRemove(false);
 }
-bool CodexBehaviorVerifier::start(const application::assistant::CodexCompatibilityReport& report, const QJsonArray& tools)
+bool CodexBehaviorVerifier::start(const application::assistant::CodexCompatibilityReport& report, const QJsonArray& tools,
+                                 bool disableImageTool)
 {
     if (m_active || !report.protocolCompatible || report.binaryIdentity.isEmpty()
         || !CodexSchemaInspector::matchesBinaryIdentity(report.canonicalExecutable, report.binaryIdentity)) return false;
@@ -190,6 +191,7 @@ bool CodexBehaviorVerifier::start(const application::assistant::CodexCompatibili
     if (inventory.write(bytes) != bytes.size()) return false;
     inventory.close();
     m_report = report; m_verifyTools = !tools.isEmpty(); m_stage = 0; m_outputBytes = 0; m_cancelled = false; m_limitExceeded = false;
+    m_disableImageTool = disableImageTool;
     m_active = true; m_elapsed.start(); m_deadline.start(180000); runStage(); return true;
 }
 void CodexBehaviorVerifier::runStage()
@@ -201,6 +203,7 @@ void CodexBehaviorVerifier::runStage()
     QStringList arguments{"-I", "-B", m_directory->filePath(name), "--executable", m_report.canonicalExecutable,
         "--version", m_report.reportedVersion, "--output", m_directory->filePath(m_stage == 0 ? "capabilities.json" : "tools.json")};
     if (m_stage == 1) arguments << "--specifications" << m_directory->filePath("inventory.json");
+    if (m_disableImageTool) arguments << "--disable-view-image";
     m_process.setProgram(m_python); m_process.setArguments(arguments);
     m_process.setProcessEnvironment(application::assistant::codexBaseEnvironment(QProcessEnvironment::systemEnvironment()));
     m_process.setWorkingDirectory(m_directory->path()); m_process.start();

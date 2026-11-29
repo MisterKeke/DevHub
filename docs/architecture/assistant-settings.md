@@ -59,9 +59,12 @@ are not displayed.
 The two implemented adapters use 0.160.1 and 0.162.0-alpha.17.2 fixture anchors;
 matching releases can share an adapter. Reported versions preserve semantic
 prerelease/build suffixes but do not grant admission. Compatibility status is
-shown separately from effective configuration restrictions. Verify runtime
-restrictions runs explicit offline synthetic checks using native Python 3 and
-disposable Codex homes. Missing behavioral evidence leaves Send disabled.
+shown separately from effective configuration restrictions. A new executable
+automatically runs offline synthetic checks once connected with a verified
+ChatGPT account and restricted runtime configuration. The checks use native
+Python 3 and disposable Codex homes. **Verify runtime restrictions** can retry
+the checks, and matching evidence is reused. Missing behavioral evidence leaves
+Send disabled.
 
 Model choices come from the tested `model/list` response's first 100 entries.
 Hidden/non-text entries are omitted; duplicates are collapsed and availability

@@ -122,15 +122,16 @@ struct GitHubWorkflowJob final
     QStringList failedSteps;
 };
 
-struct GitHubPullRequestDetails final
+enum class GitHubPullRequestSection { Files, Reviews, Checks };
+
+struct GitHubPullRequestSectionData final
 {
-    GitHubPullRequest pullRequest;
     QVector<GitHubPullRequestFile> files;
     QVector<GitHubReview> reviews;
     QVector<GitHubDiscussionComment> comments;
     QVector<GitHubCheckRun> checks;
     QVector<GitHubWorkflowRun> workflowRuns;
-    QVector<GitHubWorkflowJob> failedJobs;
+    bool reviewsAvailable = false;
     QStringList partialErrors;
 };
 
@@ -150,7 +151,7 @@ Q_DECLARE_METATYPE(devhub::application::github::GitHubRepository)
 Q_DECLARE_METATYPE(QVector<devhub::application::github::GitHubRepository>)
 Q_DECLARE_METATYPE(devhub::application::github::GitHubPullRequest)
 Q_DECLARE_METATYPE(QVector<devhub::application::github::GitHubPullRequest>)
-Q_DECLARE_METATYPE(devhub::application::github::GitHubPullRequestDetails)
+Q_DECLARE_METATYPE(devhub::application::github::GitHubPullRequestSectionData)
 Q_DECLARE_METATYPE(devhub::application::github::GitHubWorkflowJob)
 Q_DECLARE_METATYPE(QVector<devhub::application::github::GitHubWorkflowJob>)
 Q_DECLARE_METATYPE(devhub::application::github::GitHubMonitorSnapshot)

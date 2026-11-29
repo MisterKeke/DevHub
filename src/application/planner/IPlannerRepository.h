@@ -21,6 +21,8 @@ class IPlannerRepository
     virtual ~IPlannerRepository() = default;
     [[nodiscard]] virtual shared::common::Result<PlannerTask> createTask(PlannerTask task) = 0;
     [[nodiscard]] virtual shared::common::Result<PlannerTask>
+    saveTask(PlannerTask task, std::optional<qint64> expectedRevision) = 0;
+    [[nodiscard]] virtual shared::common::Result<PlannerTask>
     createImportedTask(PlannerTask task, bool allowAdditionalCopy) = 0;
     [[nodiscard]] virtual shared::common::Result<QHash<QString, int>>
     importedSourceTaskCounts(const QString& workspaceId, const QString& sourceProfileIdentity) = 0;

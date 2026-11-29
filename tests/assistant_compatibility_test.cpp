@@ -9,6 +9,7 @@
 #include <QElapsedTimer>
 #include <QJsonDocument>
 #include <QTest>
+#include <QSignalSpy>
 #ifdef Q_OS_WIN
 #include <windows.h>
 #endif
@@ -141,6 +142,102 @@ private slots:
         QVERIFY(wire.accepts("Response:TurnStartResponse", QJsonObject{{"turn", value}}));
         value.insert("status", "unknownTerminalStatus");
         QVERIFY(!wire.accepts("Response:TurnStartResponse", QJsonObject{{"turn", value}}));
+    }
+    void comparesOnlyTheTextVariantForUserInput() {
+        auto files = bundle();
+        const auto editVariant = [](QJsonObject& input, const QString& kind, const auto& edit) {
+            auto variants = input.value("oneOf").toArray();
+            for (qsizetype i = 0; i < variants.size(); ++i) {
+                auto variant = variants.at(i).toObject();
+                auto props = variant.value("properties").toObject();
+                if (props.value("type").toObject().value("enum").toArray() != QJsonArray{kind}) continue;
+                edit(variant, props);
+                variant.insert("properties", props);
+                variants.replace(i, variant);
+                break;
+            }
+            input.insert("oneOf", variants);
+        };
+        changeDefinition(files, "UserInput", [&](QJsonObject& input) {
+            editVariant(input, "audio", [](QJsonObject& audio, QJsonObject& props) {
+                props.remove("url");
+                audio.insert("required", QJsonArray{"type"});
+            });
+        });
+        const auto report = CodexSchemaSurface::inspect(files);
+        QVERIFY2(report.protocolCompatible, qPrintable(report.explanation));
+        QVERIFY(!report.runtimePolicyVerified);
+        auto ambiguous = files;
+        changeDefinition(ambiguous, "UserInput", [&](QJsonObject& input) {
+            editVariant(input, "audio", [](QJsonObject& audio, QJsonObject& props) {
+                props.remove("type");
+                audio.remove("required");
+            });
+        });
+        QVERIFY(!CodexSchemaSurface::inspect(ambiguous).protocolCompatible);
+        changeDefinition(files, "UserInput", [&](QJsonObject& input) {
+            editVariant(input, "text", [](QJsonObject&, QJsonObject& props) {
+                props.insert("text", QJsonObject{{"type", "number"}});
+            });
+        });
+        QVERIFY(!CodexSchemaSurface::inspect(files).protocolCompatible);
+    }
+    void newAccountModesCannotAuthorizeChat() {
+        auto files = bundle();
+        changeDefinition(files, "Account", [](QJsonObject& account) {
+            auto variants = account.value("oneOf").toArray();
+            variants.append(QJsonObject{{"type", "object"}, {"required", QJsonArray{"type"}},
+                {"properties", QJsonObject{{"type", QJsonObject{{"enum", QJsonArray{"newProvider"}}}}}}});
+            account.insert("oneOf", variants);
+        });
+        changeDefinition(files, "PlanType", [](QJsonObject& plan) {
+            auto labels = plan.value("enum").toArray(); labels.append("newPlan"); plan.insert("enum", labels);
+        });
+        QVERIFY(CodexSchemaSurface::inspect(files).protocolCompatible);
+        auto account = chatGptAccount();
+        account.insert("account", QJsonObject{{"type", "newProvider"}});
+        Session s;
+        QVERIFY(s.ready(account));
+        QCOMPARE(s.client.account().mode, CodexAccountMode::Other);
+        QVERIFY(!s.client.canStartConversation());
+    }
+    void incompatibleResumeStillAllowsNewChats() {
+        auto files = bundle();
+        auto snapshot = files.value("projection.json").toObject();
+        auto contracts = snapshot.value("contracts").toObject();
+        contracts.remove("ClientRequest:thread/resume");
+        snapshot.insert("contracts", contracts);
+        files.insert("projection.json", snapshot);
+        const auto report = CodexSchemaSurface::inspect(files);
+        QVERIFY2(report.protocolCompatible, qPrintable(report.explanation));
+        QVERIFY(!report.resume);
+
+        Session s;
+        QVERIFY(s.client.launch({{"C:/fixture/codex.exe", "0.171.0", report},
+            CodexRuntimeProfile::launchArguments().value(), s.scratch.path(), {}, 1}));
+        s.reply("initialize", {{"codexHome", s.scratch.path()}, {"userAgent", "fixture"}, {"platformFamily", "windows"}, {"platformOs", "windows"}});
+        s.reply("account/read", chatGptAccount());
+        s.reply("config/read", safeConfig());
+        s.reply("configRequirements/read", {{"requirements", QJsonValue::Null}});
+        QVERIFY(s.openThread());
+        QVERIFY(!s.client.resumeThread(s.client.threadBinding()));
+        QVERIFY(s.transport.lastRequest("thread/resume").isEmpty());
+        QVERIFY(s.beginTurn());
+    }
+    void automaticVerificationAttemptsOnceAndLeavesSendGatedWithoutEvidence() {
+        Session s;
+        QVERIFY(s.ready());
+        s.transport.native = true;
+        QSignalSpy changed(&s.client, &CodexClient::compatibilityChanged);
+        for (int i = 0; i < 2; ++i) {
+            QVERIFY(s.client.listModels());
+            s.reply("model/list", {{"data", QJsonArray{}}});
+        }
+        QCOMPARE(changed.size(), 2);
+        QVERIFY(qvariant_cast<CodexCompatibilityReport>(changed.at(0).at(0)).verificationInProgress);
+        QVERIFY(!s.client.compatibilityReport().verificationInProgress);
+        QVERIFY(!s.client.compatibilityReport().runtimePolicyVerified);
+        QVERIFY(!s.client.canStartConversation());
     }
     void missingOrChangedRequirementsFail() {
         auto missing = bundle();
