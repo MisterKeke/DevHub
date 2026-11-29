@@ -1,7 +1,7 @@
 param(
     [string]$QtRoot = $env:QT_ROOT_DIR,
     [string]$VcpkgRoot = $env:VCPKG_ROOT,
-    [string]$VcpkgInstalledDirectory,
+    [string]$VcpkgInstalledDirectory = $env:VCPKG_INSTALLED_DIR,
     [string]$CompilerBin,
     [string]$CMakePath,
     [string]$InnoCompiler,
@@ -79,14 +79,13 @@ foreach ($compiler in @($cCompiler, $cxxCompiler, $resourceCompiler)) {
 }
 $env:PATH = "$CompilerBin;$env:PATH"
 $qtPackagePrefix = $env:QT_ROOT_DIR.Replace('\', '/')
-$resolvedVcpkgInstalledDirectory = if ([string]::IsNullOrWhiteSpace($VcpkgInstalledDirectory)) {
-    Join-Path $repoRoot ".tools/vcpkg_installed"
-} else {
-    if (!(Test-Path -LiteralPath $VcpkgInstalledDirectory)) {
-        New-Item -ItemType Directory -Path $VcpkgInstalledDirectory -Force | Out-Null
-    }
-    (Resolve-Path -LiteralPath $VcpkgInstalledDirectory).Path
+$vcpkgDataDirectory = if ($env:DEVHUB_VCPKG_DATA_DIR) { $env:DEVHUB_VCPKG_DATA_DIR } else { Join-Path $repoRoot '.tools' }
+if ([string]::IsNullOrWhiteSpace($VcpkgInstalledDirectory)) {
+    $VcpkgInstalledDirectory = Join-Path $vcpkgDataDirectory 'vcpkg_installed'
+} elseif (!(Test-Path -LiteralPath $VcpkgInstalledDirectory)) {
+    New-Item -ItemType Directory -Path $VcpkgInstalledDirectory -Force | Out-Null
 }
+$resolvedVcpkgInstalledDirectory = [IO.Path]::GetFullPath($VcpkgInstalledDirectory)
 $cmakeVcpkgInstalledDirectory = $resolvedVcpkgInstalledDirectory.Replace('\', '/')
 $cCompiler = $cCompiler.Replace('\', '/')
 $cxxCompiler = $cxxCompiler.Replace('\', '/')
@@ -98,7 +97,8 @@ $stageDirectory = if ($PortableOnly) {
     Join-Path $repoRoot "out/release-stage"
 }
 $releaseDirectory = Join-Path $repoRoot "out/release"
-$binaryCacheDirectory = Join-Path $repoRoot ".tools/vcpkg_binary_cache"
+$binaryCacheDirectory = $env:VCPKG_DEFAULT_BINARY_CACHE
+if (!$binaryCacheDirectory) { $binaryCacheDirectory = Join-Path $vcpkgDataDirectory 'vcpkg_binary_cache' }
 $env:VCPKG_DEFAULT_BINARY_CACHE = $binaryCacheDirectory
 New-Item -ItemType Directory -Path $binaryCacheDirectory -Force | Out-Null
 $version = (Select-String -Path (Join-Path $repoRoot "CMakeLists.txt") -Pattern '^project\(DevHub VERSION ([^) ]+)').Matches.Groups[1].Value

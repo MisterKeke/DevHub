@@ -9,8 +9,6 @@
       "binaryDir": "${sourceDir}/out/build/${presetName}",
       "cacheVariables": {
         "CMAKE_PREFIX_PATH": "$env{QT_ROOT_DIR}",
-        "CMAKE_TOOLCHAIN_FILE": "${sourceDir}/.tools/vcpkg/scripts/buildsystems/vcpkg.cmake",
-        "VCPKG_INSTALLED_DIR": "${sourceDir}/.tools/vcpkg_installed",
         "VCPKG_TARGET_TRIPLET": "x64-mingw-static",
         "DEVHUB_BUILD_TESTS": "ON",
         "DEVHUB_WARNINGS_AS_ERRORS": "OFF",
@@ -26,8 +24,6 @@
       "toolset": "v143,version=14.44.35207",
       "cacheVariables": {
         "CMAKE_PREFIX_PATH": "$env{QT_ROOT_DIR}",
-        "CMAKE_TOOLCHAIN_FILE": "${sourceDir}/.tools/vcpkg/scripts/buildsystems/vcpkg.cmake",
-        "VCPKG_INSTALLED_DIR": "${sourceDir}/.tools/vcpkg_installed",
         "VCPKG_TARGET_TRIPLET": "x64-windows",
         "DEVHUB_BUILD_TESTS": "ON",
         "DEVHUB_WARNINGS_AS_ERRORS": "ON"

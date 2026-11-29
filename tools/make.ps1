@@ -21,7 +21,8 @@ Options (environment variables or NAME=value arguments):
   CMAKE_PATH             cmake.exe; inferred from PATH, cache, or Qt Tools
   JOBS                   Build/test concurrency, 1-64 (default: 4)
   VCPKG_ROOT             vcpkg checkout (default: .tools/vcpkg)
-  VCPKG_INSTALLED_DIR    Installed dependencies; defaults to cache or .tools/vcpkg_installed
+  DEVHUB_VCPKG_DATA_DIR  Directory for DevHub's vcpkg install tree and package cache
+  VCPKG_INSTALLED_DIR    Override DevHub's installed dependency directory
   INSTALL_DEPS           ON/OFF; defaults to cached policy, or ON for a fresh build
 
 Fresh checkout example:
@@ -100,7 +101,13 @@ if ($installDeps -notin @('ON', 'OFF')) { throw 'INSTALL_DEPS must be ON or OFF.
 $vcpkgRoot = if ($env:VCPKG_ROOT) { $env:VCPKG_ROOT } else { Join-Path $repoRoot '.tools/vcpkg' }
 $vcpkgRoot = (Resolve-Path -LiteralPath $vcpkgRoot).Path
 $installed = $env:VCPKG_INSTALLED_DIR
-if (!$installed) { $installed = Get-CacheValue $cache 'VCPKG_INSTALLED_DIR' }
+if (!$installed -and $env:DEVHUB_VCPKG_DATA_DIR) {
+    $installed = Join-Path $env:DEVHUB_VCPKG_DATA_DIR 'vcpkg_installed'
+}
+if (!$installed) {
+    $cachedInstall = Get-CacheValue $cache 'VCPKG_INSTALLED_DIR'
+    if ($cachedInstall -and (Test-Path -LiteralPath $cachedInstall -PathType Container)) { $installed = $cachedInstall }
+}
 if (!$installed) { $installed = Join-Path $repoRoot '.tools/vcpkg_installed' }
 $installed = [IO.Path]::GetFullPath($installed)
 $env:QT_ROOT_DIR = $qtRoot

@@ -27,7 +27,7 @@ release containing that fix has been verified with the selected Windows kit.
 - Ninja.
 - Visual Studio 2022 C++ build tools with v143 14.44 for the CI preset.
 - Qt 6.11.0 or newer, including Qt Svg, for a supported Windows x64 compiler kit, available via `QT_ROOT_DIR` when configuring outside Qt Creator. CI is pinned to Qt 6.11.2 for MSVC 2022 x64. Qt 6.8.0–6.8.3 is excluded because its Markdown importer is affected by CVE-2025-3512. Later advisories are reviewed against APIs DevHub actually uses; linking a Qt module alone does not establish an exploitable path.
-- vcpkg checkout matching the baseline in `vcpkg.json`; set `VCPKG_ROOT` and pass its toolchain file when configuring.
+- vcpkg checkout matching the baseline in `vcpkg.json`. Set `VCPKG_ROOT` to use an external checkout.
 - clang-format and clang-tidy for formatting and static analysis.
 
 ## Configure and build
@@ -36,10 +36,15 @@ release containing that fix has been verified with the selected Windows kit.
 $env:QT_ROOT_DIR = 'C:\Qt\6.11.0\mingw_64'
 $env:VCPKG_ROOT = 'C:\src\vcpkg'
 $env:PATH = 'C:\Qt\Tools\mingw1310_64\bin;' + $env:PATH
-cmake --preset windows-dev -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_ROOT\scripts\buildsystems\vcpkg.cmake"
+cmake --preset windows-dev
 cmake --build --preset windows-dev-debug
 ctest --preset windows-dev-debug
 ```
+
+DevHub uses a checkout under `.tools/vcpkg` if `VCPKG_ROOT` is unset. Set
+`DEVHUB_VCPKG_DATA_DIR` to keep DevHub's `vcpkg_installed` and packaging
+`vcpkg_binary_cache` directories outside the repository. Both default to
+`.tools`. Use a fresh CMake build directory after changing the toolchain path.
 
 Use the compiler paired with the selected Qt kit. The `windows-dev` preset uses the static-library `x64-mingw-static` vcpkg triplet so libsodium is linked into DevHub. For an MSVC Qt kit, use the `windows-ci` preset and its `x64-windows` triplet instead.
 

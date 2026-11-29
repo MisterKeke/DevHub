@@ -1,5 +1,26 @@
 cmake_minimum_required(VERSION 3.28)
 
+# Choose the vcpkg toolchain before project(), preserving explicit CMake overrides.
+if(NOT DEFINED CMAKE_TOOLCHAIN_FILE AND "$ENV{CMAKE_TOOLCHAIN_FILE}" STREQUAL "")
+    if(NOT "$ENV{VCPKG_ROOT}" STREQUAL "")
+        file(TO_CMAKE_PATH "$ENV{VCPKG_ROOT}" _devhub_vcpkg_root)
+        set(CMAKE_TOOLCHAIN_FILE "${_devhub_vcpkg_root}/scripts/buildsystems/vcpkg.cmake")
+    elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.tools/vcpkg/scripts/buildsystems/vcpkg.cmake")
+        set(CMAKE_TOOLCHAIN_FILE "${CMAKE_CURRENT_SOURCE_DIR}/.tools/vcpkg/scripts/buildsystems/vcpkg.cmake")
+    endif()
+endif()
+
+if(NOT DEFINED VCPKG_INSTALLED_DIR)
+    if(NOT "$ENV{VCPKG_INSTALLED_DIR}" STREQUAL "")
+        file(TO_CMAKE_PATH "$ENV{VCPKG_INSTALLED_DIR}" VCPKG_INSTALLED_DIR)
+    elseif(NOT "$ENV{DEVHUB_VCPKG_DATA_DIR}" STREQUAL "")
+        file(TO_CMAKE_PATH "$ENV{DEVHUB_VCPKG_DATA_DIR}" _devhub_vcpkg_data_dir)
+        set(VCPKG_INSTALLED_DIR "${_devhub_vcpkg_data_dir}/vcpkg_installed")
+    else()
+        set(VCPKG_INSTALLED_DIR "${CMAKE_CURRENT_SOURCE_DIR}/.tools/vcpkg_installed")
+    endif()
+endif()
+
 # vcpkg selects its MinGW compilers from PATH independently of the application
 # compiler supplied by Qt Creator. Put that kit first before project() triggers
 # the manifest install, so cached dependencies use the same compiler/runtime.
