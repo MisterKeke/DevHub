@@ -88,6 +88,8 @@
 #include <QStatusBar>
 #include <QTimer>
 
+#include <memory>
+#include <optional>
 #include <utility>
 #include <algorithm>
 
@@ -126,6 +128,113 @@ private:
     QString m_path;
     bool m_previousRunWasUnclean = false;
     bool m_written = false;
+};
+
+
+struct AuthenticationSetup final
+{
+    infrastructure::account::SqlAccountRepository accountRepository;
+    infrastructure::filesystem::LocalUserDirectoryProvisioner directoryProvisioner;
+    infrastructure::filesystem::LocalProfileResetter profileResetter;
+    application::security::PasswordTaskService passwordTasks;
+    application::authentication::AuthenticationService authentication;
+    application::authentication::SessionController session;
+
+    AuthenticationSetup(const infrastructure::filesystem::ApplicationPaths& paths,
+        infrastructure::database::InternalDatabaseManager& database,
+        shared::identifiers::IIdGenerator& idGenerator, application::tasks::TaskScheduler& scheduler,
+        infrastructure::account::SodiumPasswordHasher& passwordHasher)
+        : accountRepository(database, idGenerator),
+          directoryProvisioner(paths.usersDirectory),
+          profileResetter(paths.localDataDirectory, paths.usersDirectory, database),
+          passwordTasks(scheduler, passwordHasher),
+          authentication(accountRepository, directoryProvisioner, profileResetter, idGenerator, passwordTasks)
+    {}
+};
+
+struct AssistantScratch final
+{
+    QString usablePath;
+
+    explicit AssistantScratch(const QString& cacheDirectory)
+    {
+        const QString path = QDir(cacheDirectory).filePath(QStringLiteral("assistant"));
+        const bool created = QDir().mkpath(path);
+        const QString canonical = QFileInfo(path).canonicalFilePath();
+        const QString expected = QDir::cleanPath(QFileInfo(path).absoluteFilePath());
+        if (created && !canonical.isEmpty()
+            && QString::compare(QDir::cleanPath(canonical), expected, Qt::CaseInsensitive) == 0) {
+            usablePath = canonical;
+        } else {
+            qWarning().noquote() << "Assistant is unavailable because its isolated cache directory could not be prepared.";
+        }
+    }
+};
+
+struct AssistantSetup final
+{
+    AssistantScratch scratch;
+    infrastructure::codex::CodexProcess process;
+    infrastructure::codex::CodexClient client;
+    infrastructure::codex::CodexExecutableLocator locator;
+    infrastructure::codex::CodexExecutableLocator setupLocator;
+    infrastructure::assistant::SqlConversationRepository conversationRepository;
+    application::assistant::AssistantController controller;
+    std::optional<application::assistant::AssistantToolRuntime> toolRuntime;
+
+    AssistantSetup(const infrastructure::filesystem::ApplicationPaths& paths,
+        infrastructure::database::InternalDatabaseManager& database, domain::account::AccountId accountId,
+        shared::time::IApplicationClock& clock, shared::identifiers::IIdGenerator& idGenerator,
+        application::tasks::TaskScheduler& scheduler, application::workspaces::WorkspaceManager& workspaceManager,
+        application::workspaces::WorkspaceContext& workspaceContext,
+        infrastructure::services::SqlServiceDefinitionRepository& serviceRepository,
+        application::services::ServiceCoordinator& serviceCoordinator,
+        infrastructure::notes::NotesRepository& notesRepository,
+        application::settings::SettingsService& settings,
+        application::lifecycle::ShutdownCoordinator& shutdown,
+        application::authentication::SessionController& session, QApplication& app)
+        : scratch(paths.cacheDirectory), client(process), conversationRepository(database, accountId),
+          controller(client, clock, idGenerator, scratch.usablePath,
+              infrastructure::codex::CodexRuntimeProfile::launchArguments().value(),
+              application::assistant::codexBaseEnvironment(QProcessEnvironment::systemEnvironment()),
+              &conversationRepository)
+    {
+        shutdown.addPreQuitParticipant(&controller,
+            [this](application::lifecycle::ShutdownCoordinator::Completion done) {
+                controller.beginShutdown(std::move(done));
+            });
+        controller.applyConfiguration({settings.value(QStringLiteral("assistant/executable")).toString(),
+            settings.value(QStringLiteral("assistant/model")).toString()});
+        controller.setPersistenceContext(accountId.toString(),
+            settings.value(QStringLiteral("assistant/restoreConversation")).toBool());
+        toolRuntime.emplace(client, controller, scheduler, workspaceManager, workspaceContext,
+                            serviceRepository, serviceCoordinator, notesRepository, settings);
+        QObject::connect(&controller, &application::assistant::AssistantController::executableProbeRequested,
+            &locator, [this](const QString& path, quint64 generation) { locator.locate(path, generation); });
+        QObject::connect(&controller, &application::assistant::AssistantController::cancelProbeRequested,
+            &locator, &infrastructure::codex::CodexExecutableLocator::cancel);
+        QObject::connect(&locator, &infrastructure::codex::CodexExecutableLocator::executableFound,
+            &controller, &application::assistant::AssistantController::executableFound);
+        QObject::connect(&locator, &infrastructure::codex::CodexExecutableLocator::probeFailed,
+            &controller, &application::assistant::AssistantController::probeFailed);
+        QObject::connect(&workspaceContext, &application::workspaces::WorkspaceContext::workspaceChanged,
+            &controller, [this, &workspaceContext] {
+                const auto& active = workspaceContext.activeWorkspace();
+                controller.setContext(active ? application::assistant::AssistantContext{
+                    active->id().toString(), active->displayName(), active->path().canonicalPath()}
+                    : application::assistant::AssistantContext{});
+            });
+        QObject::connect(&session, &application::authentication::SessionController::stateChanged,
+            &controller, [this](application::authentication::SessionState state) {
+                using State = application::authentication::SessionState;
+                if (state == State::SignedIn) controller.setSessionAllowed(true);
+                else if (state == State::Locked || state == State::Locking || state == State::SigningOut
+                         || state == State::SignedOut || state == State::Cleared || state == State::NoAccount)
+                    controller.setSessionAllowed(false, true);
+            });
+        QObject::connect(&app, &QCoreApplication::aboutToQuit, &controller,
+            [this] { locator.cancel(); setupLocator.cancel(); controller.setSessionAllowed(false); });
+    }
 };
 
 } // namespace
@@ -256,14 +365,10 @@ int ApplicationBootstrapper::runApplication(const infrastructure::filesystem::Ap
     (void)notificationRepository.prune(settingsService.value(QStringLiteral("notifications/retentionDays")).toInt());
     application::lifecycle::ShutdownCoordinator shutdown(m_application, lifecycle, scheduler, eventHub);
 
-    infrastructure::account::SqlAccountRepository accountRepository(database, m_idGenerator);
-    infrastructure::filesystem::LocalUserDirectoryProvisioner directoryProvisioner(paths.usersDirectory);
-    infrastructure::filesystem::LocalProfileResetter profileResetter(
-        paths.localDataDirectory, paths.usersDirectory, database);
-    application::security::PasswordTaskService passwordTasks(scheduler, passwordHasher);
-    application::authentication::AuthenticationService authentication(
-        accountRepository, directoryProvisioner, profileResetter, m_idGenerator, passwordTasks);
-    application::authentication::SessionController session;
+    AuthenticationSetup authenticationSetup(paths, database, m_idGenerator, scheduler, passwordHasher);
+    auto& accountRepository = authenticationSetup.accountRepository;
+    auto& authentication = authenticationSetup.authentication;
+    auto& session = authenticationSetup.session;
 
     std::optional<domain::account::Account> storedAccount;
     auto accountLookup = accountRepository.findSingleAccount();
@@ -287,11 +392,14 @@ int ApplicationBootstrapper::runApplication(const infrastructure::filesystem::Ap
     const bool initiallySigningIn = storedAccount.has_value();
     const QString initialUsername = initiallySigningIn
         ? storedAccount->displayUsername().value() : QString();
+    const auto createAuthenticationWindow = [&](bool signingIn, const QString& username, QElapsedTimer* timer) {
+        return std::make_unique<presentation::authentication::AuthenticationWindow>(
+            signingIn, username, authentication, session, nullptr, timer,
+            settingsService.value(QStringLiteral("security/keepSessionDefault")).toBool(), themeManager);
+    };
     m_application.setQuitOnLastWindowClosed(false);
-    presentation::authentication::AuthenticationWindow authenticationWindow(
-        initiallySigningIn, initialUsername, authentication, session, nullptr, &startupTimer,
-        settingsService.value(QStringLiteral("security/keepSessionDefault")).toBool(), themeManager);
-    const bool authenticated = authenticationWindow.exec() == QDialog::Accepted
+    auto authenticationWindow = createAuthenticationWindow(initiallySigningIn, initialUsername, &startupTimer);
+    const bool authenticated = authenticationWindow->exec() == QDialog::Accepted
         && session.state() == application::authentication::SessionState::SignedIn;
     if (!authenticated) {
         shutdown.requestShutdown();
@@ -328,6 +436,7 @@ int ApplicationBootstrapper::runApplication(const infrastructure::filesystem::Ap
     infrastructure::buildtest::SqlBuildHistoryRepository buildHistoryRepository(database, session.account()->id());
     application::buildtest::BuildExecutionCoordinator buildExecution(
         buildHistoryRepository, processLauncher, workspaceContext, paths.logDirectory, redactor);
+    const auto wireManagedWorkspaceServices = [&] {
     shutdown.addPreQuitParticipant(&buildExecution,
         [&buildExecution](application::lifecycle::ShutdownCoordinator::Completion done) {
             buildExecution.beginShutdown(std::move(done));
@@ -356,6 +465,8 @@ int ApplicationBootstrapper::runApplication(const infrastructure::filesystem::Ap
                 (void)notifications.post(std::move(draft));
             }
         });
+    };
+    wireManagedWorkspaceServices();
     infrastructure::ports::WindowsPortProvider portProvider;
     infrastructure::ports::WindowsProcessInspector processInspector;
     application::ports::PortMonitorService portMonitor(portProvider, processInspector);
@@ -380,6 +491,7 @@ int ApplicationBootstrapper::runApplication(const infrastructure::filesystem::Ap
     scanBudget.validateSQLiteHeader = QSettings().value(QStringLiteral("detection/validateSQLiteHeader"), false).toBool();
     application::detection::WorkspaceScanService scanService(scheduler, scanner, detectorRegistry,
         detectionRepository, workspaceContext, m_clock, scanBudget, &settingsService);
+    const auto wireWorkspaceDetection = [&] {
     QObject::connect(&workspaceContext, &application::workspaces::WorkspaceContext::workspaceChanged,
         &scanService, [&workspaceContext, &scanService](const QString& workspaceId, const QString&) {
             if (workspaceId.isEmpty()) return;
@@ -388,57 +500,14 @@ int ApplicationBootstrapper::runApplication(const infrastructure::filesystem::Ap
                 if (active && active->id().toString() == workspaceId) scanService.schedule(*active);
             });
         });
-    const QString assistantScratch = QDir(paths.cacheDirectory).filePath(QStringLiteral("assistant"));
-    const bool scratchCreated = QDir().mkpath(assistantScratch);
-    const QString canonicalScratch = QFileInfo(assistantScratch).canonicalFilePath();
-    const QString expectedScratch = QDir::cleanPath(QFileInfo(assistantScratch).absoluteFilePath());
-    const bool assistantScratchReady = scratchCreated && !canonicalScratch.isEmpty()
-        && QString::compare(QDir::cleanPath(canonicalScratch), expectedScratch, Qt::CaseInsensitive) == 0;
-    if (!assistantScratchReady) {
-        qWarning().noquote() << "Assistant is unavailable because its isolated cache directory could not be prepared.";
-    }
-    infrastructure::codex::CodexProcess assistantProcess;
-    infrastructure::codex::CodexClient assistantClient(assistantProcess);
-    infrastructure::codex::CodexExecutableLocator assistantLocator;
-    infrastructure::codex::CodexExecutableLocator assistantSetupLocator;
-    infrastructure::assistant::SqlConversationRepository assistantConversationRepository(database, session.account()->id());
-    application::assistant::AssistantController assistantController(assistantClient, m_clock, m_idGenerator,
-        assistantScratchReady ? canonicalScratch : QString{}, infrastructure::codex::CodexRuntimeProfile::launchArguments().value(),
-        application::assistant::codexBaseEnvironment(QProcessEnvironment::systemEnvironment()), &assistantConversationRepository);
-    shutdown.addPreQuitParticipant(&assistantController,
-        [&assistantController](application::lifecycle::ShutdownCoordinator::Completion done) {
-            assistantController.beginShutdown(std::move(done));
-        });
-    assistantController.applyConfiguration({settingsService.value(QStringLiteral("assistant/executable")).toString(), settingsService.value(QStringLiteral("assistant/model")).toString()});
-    assistantController.setPersistenceContext(session.account()->id().toString(),
-        settingsService.value(QStringLiteral("assistant/restoreConversation")).toBool());
-    application::assistant::AssistantToolRuntime assistantToolRuntime(assistantClient, assistantController,
-        scheduler, workspaceManager, workspaceContext, serviceRepository, serviceCoordinator, notesRepository,
-        settingsService);
-    QObject::connect(&assistantController, &application::assistant::AssistantController::executableProbeRequested,
-        &assistantLocator, [&assistantLocator](const QString& path, quint64 generation) { assistantLocator.locate(path, generation); });
-    QObject::connect(&assistantController, &application::assistant::AssistantController::cancelProbeRequested,
-        &assistantLocator, &infrastructure::codex::CodexExecutableLocator::cancel);
-    QObject::connect(&assistantLocator, &infrastructure::codex::CodexExecutableLocator::executableFound,
-        &assistantController, &application::assistant::AssistantController::executableFound);
-    QObject::connect(&assistantLocator, &infrastructure::codex::CodexExecutableLocator::probeFailed,
-        &assistantController, &application::assistant::AssistantController::probeFailed);
-    QObject::connect(&workspaceContext, &application::workspaces::WorkspaceContext::workspaceChanged,
-        &assistantController, [&assistantController, &workspaceContext] {
-            const auto& active = workspaceContext.activeWorkspace();
-            assistantController.setContext(active ? application::assistant::AssistantContext{
-                active->id().toString(), active->displayName(), active->path().canonicalPath()} : application::assistant::AssistantContext{});
-        });
-    QObject::connect(&session, &application::authentication::SessionController::stateChanged,
-        &assistantController, [&assistantController](application::authentication::SessionState state) {
-            using State = application::authentication::SessionState;
-            if (state == State::SignedIn) assistantController.setSessionAllowed(true);
-            else if (state == State::Locked || state == State::Locking || state == State::SigningOut
-                     || state == State::SignedOut || state == State::Cleared || state == State::NoAccount)
-                assistantController.setSessionAllowed(false, true);
-        });
-    QObject::connect(&m_application, &QCoreApplication::aboutToQuit, &assistantController,
-        [&assistantController, &assistantLocator, &assistantSetupLocator] { assistantLocator.cancel(); assistantSetupLocator.cancel(); assistantController.setSessionAllowed(false); });
+    };
+    wireWorkspaceDetection();
+    AssistantSetup assistantSetup(paths, database, session.account()->id(), m_clock, m_idGenerator,
+        scheduler, workspaceManager, workspaceContext, serviceRepository, serviceCoordinator,
+        notesRepository, settingsService, shutdown, session, m_application);
+    auto& assistantController = assistantSetup.controller;
+    auto& assistantToolRuntime = *assistantSetup.toolRuntime;
+    auto& assistantSetupLocator = assistantSetup.setupLocator;
     infrastructure::planner::SqlPlannerRepository plannerRepository(database, session.account()->id());
     application::planner::PlannerValidation plannerValidation;
     application::planner::PlannerService plannerService(plannerRepository, plannerValidation, m_idGenerator, m_clock);
@@ -487,7 +556,7 @@ int ApplicationBootstrapper::runApplication(const infrastructure::filesystem::Ap
                      &mainWindow, [&mainWindow] { mainWindow.close(); });
     QObject::connect(&mainWindow, &presentation::shell::MainWindow::signOutRequested,
                      &mainWindow, [this, &mainWindow, &session, &accountRepository,
-                      &authentication, &shutdown, &workspaceContext, &settingsService, themeManager] {
+                      &authentication, &shutdown, &workspaceContext, &settingsService, &createAuthenticationWindow, themeManager] {
         if (!mainWindow.confirmDatabaseTransition()) return;
         workspaceContext.clear();
         session.signOut();
@@ -498,10 +567,8 @@ int ApplicationBootstrapper::runApplication(const infrastructure::filesystem::Ap
             return;
         }
         m_application.setQuitOnLastWindowClosed(false);
-        presentation::authentication::AuthenticationWindow signInWindow(
-            true, account.value()->displayUsername().value(), authentication, session, nullptr, nullptr,
-            settingsService.value(QStringLiteral("security/keepSessionDefault")).toBool(), themeManager);
-        const bool signedIn = signInWindow.exec() == QDialog::Accepted
+        auto signInWindow = createAuthenticationWindow(true, account.value()->displayUsername().value(), nullptr);
+        const bool signedIn = signInWindow->exec() == QDialog::Accepted
             && session.state() == application::authentication::SessionState::SignedIn;
         if (signedIn) {
             m_application.setQuitOnLastWindowClosed(true);

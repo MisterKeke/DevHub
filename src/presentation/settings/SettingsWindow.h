@@ -6,7 +6,7 @@
 class QWidget;
 class QLabel;
 class QPushButton;
-namespace devhub::application::settings { class SettingsService; }
+namespace devhub::application::settings { class SettingsService; struct SettingDescriptor; }
 namespace devhub::presentation::theme { class ThemeManager; }
 namespace devhub::application::assistant { class AssistantController; class ICodexExecutableProbe; }
 namespace devhub::application::github { class GitHubService; }
@@ -25,6 +25,8 @@ signals:
 private:
     void saveSettings();
     void updateChangeState();
+    [[nodiscard]] static QWidget* createSettingControl(const application::settings::SettingDescriptor& descriptor,
+                                                       const QVariant& value, QWidget* page);
     [[nodiscard]] QVariant valueForControl(QWidget* control) const;
     application::settings::SettingsService& m_settings;
     presentation::theme::ThemeManager& m_theme;

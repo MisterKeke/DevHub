@@ -209,63 +209,65 @@ void AuthenticationService::changePassword(const domain::account::NormalizedUser
                 newPasswordHolder->clear();
                 return;
             }
-            auto* result = std::get_if<shared::common::Result<security::PasswordVerificationResult>>(&outcome);
-            if (result == nullptr) {
+             const auto rejectChange = [&](domain::errors::AppError error) {
                 service->setBusy(false);
                 newPasswordHolder->fill(QChar(u'\0'));
                 newPasswordHolder->clear();
-                completion(shared::common::Result<void>::failure(domain::errors::AppError::failure(
+                 completion(shared::common::Result<void>::failure(std::move(error)));
+             };
+             auto* result = std::get_if<shared::common::Result<security::PasswordVerificationResult>>(&outcome);
+             if (result == nullptr) {
+                 rejectChange(domain::errors::AppError::failure(
                     domain::errors::ErrorCode::OperationCancelled,
                     domain::errors::ErrorCategory::Authentication,
                     QStringLiteral("Password change was cancelled."),
                     QStringLiteral("The current-password verification was cancelled."),
+                     QStringLiteral("change local account password")));
+                return;
+            }
+            if (!*result) {
+                 rejectChange(result->error());
+                return;
+            }
+            if (!result->value().verified) {
+                 rejectChange(invalidCredentialsError());
+                return;
+            }
+             service->hashNewPassword(credentials, newPasswordHolder, std::move(completion));
+        });
+}
+
+void AuthenticationService::hashNewPassword(std::shared_ptr<accounts::AccountCredentials> credentials,
+                                            std::shared_ptr<QString> newPassword,
+                                            VoidCompletion completion)
+{
+    QPointer<AuthenticationService> service(this);
+    [[maybe_unused]] const auto hashTask = m_passwordTasks.hashPassword(
+        std::move(*newPassword),
+        [service, credentials, newPassword, completion = std::move(completion)](auto outcome) mutable {
+            if (!service) {
+                newPassword->fill(QChar(u'\0'));
+                newPassword->clear();
+                return;
+            }
+            service->setBusy(false);
+            auto* result = std::get_if<shared::common::Result<domain::account::PasswordVerifier>>(&outcome);
+            if (result == nullptr) {
+                completion(shared::common::Result<void>::failure(domain::errors::AppError::failure(
+                    domain::errors::ErrorCode::OperationCancelled,
+                    domain::errors::ErrorCategory::Authentication,
+                    QStringLiteral("Password change was cancelled."),
+                    QStringLiteral("The new-password hashing task was cancelled."),
                     QStringLiteral("change local account password"))));
                 return;
             }
             if (!*result) {
-                service->setBusy(false);
-                newPasswordHolder->fill(QChar(u'\0'));
-                newPasswordHolder->clear();
                 completion(shared::common::Result<void>::failure(result->error()));
                 return;
             }
-            if (!result->value().verified) {
-                service->setBusy(false);
-                newPasswordHolder->fill(QChar(u'\0'));
-                newPasswordHolder->clear();
-                completion(shared::common::Result<void>::failure(invalidCredentialsError()));
-                return;
-            }
-            [[maybe_unused]] const auto hashTask = service->m_passwordTasks.hashPassword(
-                std::move(*newPasswordHolder),
-                [service, credentials, newPasswordHolder,
-                 completion = std::move(completion)](auto hashOutcome) mutable {
-                    if (!service) {
-                        newPasswordHolder->fill(QChar(u'\0'));
-                        newPasswordHolder->clear();
-                        return;
-                    }
-                    service->setBusy(false);
-                    auto* hashResult = std::get_if<shared::common::Result<domain::account::PasswordVerifier>>(
-                        &hashOutcome);
-                    if (hashResult == nullptr) {
-                        completion(shared::common::Result<void>::failure(domain::errors::AppError::failure(
-                            domain::errors::ErrorCode::OperationCancelled,
-                            domain::errors::ErrorCategory::Authentication,
-                            QStringLiteral("Password change was cancelled."),
-                            QStringLiteral("The new-password hashing task was cancelled."),
-                            QStringLiteral("change local account password"))));
-                        return;
-                    }
-                    if (!*hashResult) {
-                        completion(shared::common::Result<void>::failure(hashResult->error()));
-                        return;
-                    }
-                    auto stored = service->m_repository.replacePasswordVerifier(
-                        credentials->account.id(), std::move(*hashResult).value(),
-                        QDateTime::currentDateTimeUtc());
-                    completion(std::move(stored));
-                });
+            auto stored = service->m_repository.replacePasswordVerifier(
+                credentials->account.id(), std::move(*result).value(), QDateTime::currentDateTimeUtc());
+            completion(std::move(stored));
         });
 }
 

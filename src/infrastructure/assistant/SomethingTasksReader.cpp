@@ -1,4 +1,5 @@
 #include "SomethingTasksReader.h"
+#include "../database/SqliteTypeAffinity.h"
 
 #include <QFileInfo>
 #include <QHash>
@@ -85,18 +86,6 @@ QString sqliteFailureCode(const QString& detail, const QString& fallback = QStri
     if (error.contains(QStringLiteral("busy")) || error.contains(QStringLiteral("locked")))
         return QStringLiteral("database_busy");
     return fallback;
-}
-
-QString sqliteAffinity(QString declaredType)
-{
-    declaredType = declaredType.toUpper();
-    if (declaredType.contains(QStringLiteral("INT"))) return QStringLiteral("INTEGER");
-    if (declaredType.contains(QStringLiteral("CHAR")) || declaredType.contains(QStringLiteral("CLOB"))
-        || declaredType.contains(QStringLiteral("TEXT"))) return QStringLiteral("TEXT");
-    if (declaredType.contains(QStringLiteral("BLOB")) || declaredType.isEmpty()) return QStringLiteral("BLOB");
-    if (declaredType.contains(QStringLiteral("REAL")) || declaredType.contains(QStringLiteral("FLOA"))
-        || declaredType.contains(QStringLiteral("DOUB"))) return QStringLiteral("REAL");
-    return QStringLiteral("NUMERIC");
 }
 
 class ReadOnlyConnection final {
@@ -188,7 +177,7 @@ bool validateSchema(QSqlDatabase& db, const application::tasks::CancellationToke
         if (!columns.exec()) { *failureResult = failure(sqliteFailureCode(columns.lastError().text(), QStringLiteral("schema_incompatible"))); return false; }
         QHash<QString, QString> found;
         while (columns.next()) found.insert(columns.value(1).toString().toCaseFolded(),
-            sqliteAffinity(columns.value(2).toString()));
+            database::sqliteTypeAffinity(columns.value(2).toString()));
         if (columns.lastError().isValid()) {
             *failureResult = failure(sqliteFailureCode(columns.lastError().text(), QStringLiteral("schema_incompatible")));
             return false;

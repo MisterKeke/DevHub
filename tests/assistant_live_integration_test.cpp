@@ -214,91 +214,13 @@ private slots:
         if (!marker.open(QIODevice::ReadOnly) || marker.read(128) != QByteArray(kProfileMarkerValue)) {
             QSKIP("The disposable CODEX_HOME sentinel file is missing or invalid.");
         }
-        QVERIFY(m_scratch.isValid());
-
-        QProcess versionProbe;
-        versionProbe.setProgram(m_executable);
-        versionProbe.setArguments({QStringLiteral("--version")});
-        versionProbe.setProcessEnvironment(liveProcessEnvironment(m_codexHome));
-        versionProbe.setProcessChannelMode(QProcess::SeparateChannels);
-        versionProbe.start();
-        QVERIFY2(versionProbe.waitForStarted(3000) && versionProbe.waitForFinished(5000),
-            "The explicit Codex executable did not answer its bounded --version probe.");
-        const auto detectedVersion = CodexVersionSupport::parseVersionResponse(
-            QString::fromLocal8Bit(versionProbe.readAllStandardOutput()));
-        QVERIFY2(versionProbe.exitCode() == 0 && detectedVersion.has_value(),
-            "The explicit Codex executable returned an invalid version response.");
-        m_version = *detectedVersion;
-
-        m_process = std::make_unique<CodexProcess>();
-        m_client = std::make_unique<CodexClient>(*m_process);
-        m_controller = std::make_unique<AssistantController>(*m_client, m_clock, m_ids,
-            m_scratch.path(), CodexRuntimeProfile::launchArguments().value(),
-            liveProcessEnvironment(m_codexHome), &m_repository);
-        m_controller->setPersistenceContext(QLatin1String(kTestAccountScope), true);
-
+        QString setupFailure;
+        QVERIFY2(initializeLiveFixture(&setupFailure), qPrintable(setupFailure));
         QSignalSpy toolActivity(m_controller.get(), &AssistantController::toolActivityChanged);
-        if (CodexVersionSupport::fixtureVersions().contains(m_version)) {
-            const QString git = QStandardPaths::findExecutable(QStringLiteral("git"));
-            QVERIFY2(!git.isEmpty(), "The live dynamic-tool check requires Git on PATH for its disposable repository.");
-            QVERIFY(m_toolWorkspace.isValid());
-            QProcess gitInit;
-            gitInit.setProgram(git); gitInit.setArguments({QStringLiteral("init"), QStringLiteral("--quiet")});
-            gitInit.setWorkingDirectory(m_toolWorkspace.path()); gitInit.start();
-            QVERIFY(gitInit.waitForStarted(3000)); QVERIFY(gitInit.waitForFinished(10000)); QCOMPARE(gitInit.exitCode(), 0);
-
-            const auto accountId = devhub::domain::account::AccountId::fromString(
-                QStringLiteral("92f343d4-5b1e-41ac-9c83-99f6410e1b3f")).value();
-            const auto workspaceId = devhub::domain::workspace::WorkspaceId::fromString(
-                QStringLiteral("8a0d03aa-6cd0-46b6-941b-2b362053d97f")).value();
-            const QString workspaceRoot = canonicalPath(m_toolWorkspace.path());
-            const devhub::domain::workspace::Workspace workspace(workspaceId, accountId,
-                QStringLiteral("Disposable live tool workspace"), {m_toolWorkspace.path(), workspaceRoot},
-                devhub::domain::workspace::WorkspaceStatus::Ready, false, 0, QDateTime::currentDateTimeUtc());
-            m_toolWorkspaceContext.activate(workspace);
-            m_controller->setContext({workspaceId.toString(), workspace.displayName(), workspaceRoot});
-            m_toolWorkspaceRepository.rows = {workspace};
-            m_toolWorkspaceManager = std::make_unique<devhub::application::workspaces::WorkspaceManager>(
-                m_toolWorkspaceRepository, m_toolWorkspaceValidator, m_ids, m_clock, accountId);
-            m_toolRuntime = std::make_unique<devhub::application::assistant::AssistantToolRuntime>(
-                *m_client, *m_controller, m_toolScheduler, *m_toolWorkspaceManager, m_toolWorkspaceContext,
-                m_toolServiceRepository, m_toolServiceCoordinator, m_toolNotesRepository);
-            QVERIFY(m_toolRuntime->enabledForTestedWireProfile());
-        }
-
-        connect(&m_locator, &ICodexExecutableProbe::executableFound, this,
-            [this](const CodexExecutable& executable, quint64 generation) {
-                m_version = executable.version;
-                m_controller->executableFound(executable, generation);
-            });
-        connect(&m_locator, &ICodexExecutableProbe::probeFailed, this,
-            [this](const auto& error, quint64 generation) {
-                m_probeFailed = true;
-                m_controller->probeFailed(error, generation);
-            });
-        connect(m_controller.get(), &AssistantController::executableProbeRequested,
-            &m_locator, &CodexExecutableLocator::locate);
-        connect(m_controller.get(), &AssistantController::cancelProbeRequested,
-            &m_locator, &CodexExecutableLocator::cancel);
-        connect(m_client.get(), &ICodexClient::profileChecked, this,
-            [this](bool accepted, const QStringList& reasons) {
-                m_profileChecked = true;
-                m_profileAccepted = accepted;
-                m_profileReasonCodes = reasons;
-            });
-        connect(m_client.get(), &ICodexClient::itemChanged, this,
-            [this](const CodexItem& item) {
-                if (item.type != QStringLiteral("agentMessage") || item.text.isEmpty()) return;
-                if (m_stopArmed && !item.started && !m_stopIssued) {
-                    m_stopIssued = true;
-                    m_controller->stopTurn();
-                } else if (!m_stopArmed) {
-                    m_streamObserved = true;
-                }
-            });
         QSignalSpy acceptedTurns(m_client.get(), &ICodexClient::turnAccepted);
         QSignalSpy finishedTurns(m_client.get(), &ICodexClient::turnFinished);
 
+        qInfo().noquote() << "LIVE_STAGE=handshake_profile";
         m_controller->applyConfiguration({m_executable, {}});
         m_controller->open();
         QTRY_VERIFY_WITH_TIMEOUT(m_client->isInitialized() || m_probeFailed, 15000);
@@ -319,6 +241,7 @@ private slots:
             "Live inference requires the explicit build, executable, capability, account, and disposable-home gates.");
         QTRY_VERIFY_WITH_TIMEOUT(m_controller->canSend(), 15000);
 
+        qInfo().noquote() << "LIVE_STAGE=completed_stream";
         QVERIFY(m_controller->send(QLatin1String(kCompletionPrompt)));
         QTRY_COMPARE_WITH_TIMEOUT(finishedTurns.size(), 1, 90000);
         const auto completed = qvariant_cast<CodexTurn>(finishedTurns.constFirst().at(0));
@@ -331,6 +254,7 @@ private slots:
         const auto completedTurnMessages = countTurnMessages(completedTurnId);
         QVERIFY(completedTurnMessages >= 2);
 
+        qInfo().noquote() << "LIVE_STAGE=stop";
         m_stopArmed = true;
         QVERIFY(m_controller->send(QLatin1String(kStopPrompt)));
         QTRY_VERIFY_WITH_TIMEOUT(m_stopIssued || finishedTurns.size() > 1, 30000);
@@ -340,6 +264,7 @@ private slots:
         QVERIFY(interrupted.status == CodexTurnStatus::Interrupted);
         m_stopArmed = false;
 
+        qInfo().noquote() << "LIVE_STAGE=reconnect_restore";
         const auto threadId = m_client->threadBinding().threadId;
         QVERIFY(!threadId.isEmpty());
         m_controller->reconnect();
@@ -355,6 +280,7 @@ private slots:
         bool liveReadToolPassed = false;
         bool liveReadLifecyclePassed = false;
         if (m_toolRuntime) {
+            qInfo().noquote() << "LIVE_STAGE=read_only_tool";
             QVERIFY(m_controller->send(QStringLiteral("Use the DevHub read-only tool devhub_git_status exactly once "
                 "for the currently selected disposable workspace. Then report only whether it is a Git repository.")));
             QTRY_COMPARE_WITH_TIMEOUT(finishedTurns.size(), 3, 60000);
@@ -373,6 +299,7 @@ private slots:
             QFile fixture(QDir(m_toolWorkspace.path()).filePath(QStringLiteral("readonly-fixture.txt")));
             QVERIFY(fixture.open(QIODevice::WriteOnly)); fixture.write("PRIVATE_LIVE_READ_FIXTURE"); fixture.close();
             m_toolScheduler.setGlobalConcurrencyLimit(1);
+            qInfo().noquote() << "LIVE_STAGE=read_revocation_lifecycle";
             for (const auto& scenario : {QStringLiteral("denial"), QStringLiteral("stop"), QStringLiteral("lock"), QStringLiteral("crash")}) {
                 if (!m_controller->accessAllowed()) m_controller->setSessionAllowed(true);
                 if (!m_client->isInitialized() || m_controller->operation() == AssistantOperation::Uncertain) m_controller->reconnect();
@@ -448,6 +375,113 @@ private slots:
     }
 
 private:
+    bool initializeLiveFixture(QString* failure)
+    {
+        if (!m_scratch.isValid()) {
+            *failure = QStringLiteral("The live integration scratch directory could not be created.");
+            return false;
+        }
+
+        QProcess versionProbe;
+        versionProbe.setProgram(m_executable);
+        versionProbe.setArguments({QStringLiteral("--version")});
+        versionProbe.setProcessEnvironment(liveProcessEnvironment(m_codexHome));
+        versionProbe.setProcessChannelMode(QProcess::SeparateChannels);
+        versionProbe.start();
+        if (!versionProbe.waitForStarted(3000) || !versionProbe.waitForFinished(5000)) {
+            *failure = QStringLiteral("The explicit Codex executable did not answer its bounded --version probe.");
+            return false;
+        }
+        const auto detectedVersion = CodexVersionSupport::parseVersionResponse(
+            QString::fromLocal8Bit(versionProbe.readAllStandardOutput()));
+        if (versionProbe.exitCode() != 0 || !detectedVersion.has_value()) {
+            *failure = QStringLiteral("The explicit Codex executable returned an invalid version response.");
+            return false;
+        }
+        m_version = *detectedVersion;
+
+        m_process = std::make_unique<CodexProcess>();
+        m_client = std::make_unique<CodexClient>(*m_process);
+        m_controller = std::make_unique<AssistantController>(*m_client, m_clock, m_ids,
+            m_scratch.path(), CodexRuntimeProfile::launchArguments().value(),
+            liveProcessEnvironment(m_codexHome), &m_repository);
+        m_controller->setPersistenceContext(QLatin1String(kTestAccountScope), true);
+
+        if (CodexVersionSupport::fixtureVersions().contains(m_version)) {
+            const QString git = QStandardPaths::findExecutable(QStringLiteral("git"));
+            if (git.isEmpty()) {
+                *failure = QStringLiteral("The live dynamic-tool check requires Git on PATH for its disposable repository.");
+                return false;
+            }
+            if (!m_toolWorkspace.isValid()) {
+                *failure = QStringLiteral("The disposable live tool workspace could not be created.");
+                return false;
+            }
+            QProcess gitInit;
+            gitInit.setProgram(git);
+            gitInit.setArguments({QStringLiteral("init"), QStringLiteral("--quiet")});
+            gitInit.setWorkingDirectory(m_toolWorkspace.path());
+            gitInit.start();
+            if (!gitInit.waitForStarted(3000) || !gitInit.waitForFinished(10000) || gitInit.exitCode() != 0) {
+                *failure = QStringLiteral("Git could not initialize the disposable live tool repository.");
+                return false;
+            }
+
+            const auto accountId = devhub::domain::account::AccountId::fromString(
+                QStringLiteral("92f343d4-5b1e-41ac-9c83-99f6410e1b3f")).value();
+            const auto workspaceId = devhub::domain::workspace::WorkspaceId::fromString(
+                QStringLiteral("8a0d03aa-6cd0-46b6-941b-2b362053d97f")).value();
+            const QString workspaceRoot = canonicalPath(m_toolWorkspace.path());
+            const devhub::domain::workspace::Workspace workspace(workspaceId, accountId,
+                QStringLiteral("Disposable live tool workspace"), {m_toolWorkspace.path(), workspaceRoot},
+                devhub::domain::workspace::WorkspaceStatus::Ready, false, 0, QDateTime::currentDateTimeUtc());
+            m_toolWorkspaceContext.activate(workspace);
+            m_controller->setContext({workspaceId.toString(), workspace.displayName(), workspaceRoot});
+            m_toolWorkspaceRepository.rows = {workspace};
+            m_toolWorkspaceManager = std::make_unique<devhub::application::workspaces::WorkspaceManager>(
+                m_toolWorkspaceRepository, m_toolWorkspaceValidator, m_ids, m_clock, accountId);
+            m_toolRuntime = std::make_unique<devhub::application::assistant::AssistantToolRuntime>(
+                *m_client, *m_controller, m_toolScheduler, *m_toolWorkspaceManager, m_toolWorkspaceContext,
+                m_toolServiceRepository, m_toolServiceCoordinator, m_toolNotesRepository);
+            if (!m_toolRuntime->enabledForTestedWireProfile()) {
+                *failure = QStringLiteral("The assistant tool runtime is not enabled for the tested wire profile.");
+                return false;
+            }
+        }
+
+        connect(&m_locator, &ICodexExecutableProbe::executableFound, this,
+            [this](const CodexExecutable& executable, quint64 generation) {
+                m_version = executable.version;
+                m_controller->executableFound(executable, generation);
+            });
+        connect(&m_locator, &ICodexExecutableProbe::probeFailed, this,
+            [this](const auto& error, quint64 generation) {
+                m_probeFailed = true;
+                m_controller->probeFailed(error, generation);
+            });
+        connect(m_controller.get(), &AssistantController::executableProbeRequested,
+            &m_locator, &CodexExecutableLocator::locate);
+        connect(m_controller.get(), &AssistantController::cancelProbeRequested,
+            &m_locator, &CodexExecutableLocator::cancel);
+        connect(m_client.get(), &ICodexClient::profileChecked, this,
+            [this](bool accepted, const QStringList& reasons) {
+                m_profileChecked = true;
+                m_profileAccepted = accepted;
+                m_profileReasonCodes = reasons;
+            });
+        connect(m_client.get(), &ICodexClient::itemChanged, this,
+            [this](const CodexItem& item) {
+                if (item.type != QStringLiteral("agentMessage") || item.text.isEmpty()) return;
+                if (m_stopArmed && !item.started && !m_stopIssued) {
+                    m_stopIssued = true;
+                    m_controller->stopTurn();
+                } else if (!m_stopArmed) {
+                    m_streamObserved = true;
+                }
+            });
+        return true;
+    }
+
     static QProcessEnvironment liveProcessEnvironment(const QString& codexHome)
     {
         auto environment = codexBaseEnvironment(QProcessEnvironment::systemEnvironment());

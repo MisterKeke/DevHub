@@ -129,6 +129,61 @@ QDateTime readTimestamp(const QVariant &value)
     return parsed.toUTC();
 }
 
+QString taskProjection()
+{
+    return QStringLiteral(
+        "t.id,t.workspace_id,t.title,t.description,t.is_completed,t.status,t.board_position,"
+        "t.created_at_utc,t.updated_at_utc,t.due_date,t.start_date,t.priority,t.difficulty,t.revision,"
+        "t.estimated_minutes,t.actual_tracked_minutes,COALESCE(t.milestone_id,''),"
+        "COALESCE(t.git_branch,''),COALESCE(t.github_issue_url,''),"
+        "COALESCE(t.github_pull_request_url,''),t.planner_notes,t.blocked_reason,t.source_type,"
+        "COALESCE(i.source_profile_identity,''),COALESCE(i.source_task_id,''),"
+        "COALESCE(i.source_revision,''),i.source_created_at,i.source_updated_at,i.imported_at_utc,"
+        "COALESCE(t.linked_service_id,''),COALESCE(t.linked_build_profile_id,''),"
+        "COALESCE(t.linked_test_profile_id,'')");
+}
+
+PlannerTask decodeTaskProjection(const QSqlQuery& row)
+{
+    PlannerTask task;
+    task.id = row.value(0).toString();
+    task.workspaceId = row.value(1).toString();
+    task.title = row.value(2).toString();
+    task.description = row.value(3).toString();
+    task.completed = row.value(4).toBool();
+    task.status = domain::planner::plannerStatusFromName(row.value(5).toString())
+                      .value_or(PlannerStatus::Todo);
+    task.boardPosition = row.value(6).toLongLong();
+    task.createdAtUtc = readTimestamp(row.value(7));
+    task.updatedAtUtc = readTimestamp(row.value(8));
+    task.dueDate = readDate(row.value(9));
+    task.startDate = readDate(row.value(10));
+    task.priority = row.value(11).toString();
+    task.difficulty = row.value(12).toString();
+    task.revision = row.value(13).toLongLong();
+    if (!row.value(14).isNull())
+        task.estimatedMinutes = row.value(14).toLongLong();
+    task.actualTrackedMinutes = row.value(15).toLongLong();
+    task.milestoneId = row.value(16).toString();
+    task.gitBranch = row.value(17).toString();
+    task.githubIssueUrl = row.value(18).toString();
+    task.githubPullRequestUrl = row.value(19).toString();
+    task.notes = row.value(20).toString();
+    task.blockedReason = row.value(21).toString();
+    task.sourceType = row.value(22).toString();
+    task.sourceProfileIdentity = row.value(23).toString();
+    task.sourceTaskId = row.value(24).toString();
+    task.sourceRevision = row.value(25).toString();
+    task.sourceCreatedAt = row.value(26).toString();
+    task.sourceUpdatedAt = row.value(27).toString();
+    if (!row.value(28).isNull())
+        task.importedAtUtc = readTimestamp(row.value(28));
+    task.linkedServiceId = row.value(29).toString();
+    task.linkedBuildProfileId = row.value(30).toString();
+    task.linkedTestProfileId = row.value(31).toString();
+    return task;
+}
+
 bool uniqueIds(const QStringList &ids)
 {
     QSet<QString> unique;
@@ -463,20 +518,10 @@ Result<PlannerTask> SqlPlannerRepository::getTask(const QString &workspaceId, co
         return threadFailure<PlannerTask>(QStringLiteral("read Planner task"));
     QSqlQuery query(m_database.database());
     query.prepare(QStringLiteral(
-        "SELECT "
-        "t.id,t.workspace_id,t.title,t.description,t.is_completed,t.status,t.board_position,t."
-        "created_at_utc,t.updated_at_utc,"
-        "t.due_date,t.start_date,t.priority,t.difficulty,t.revision,t.estimated_minutes,t.actual_"
-        "tracked_minutes,"
-        "COALESCE(t.milestone_id,''),COALESCE(t.git_branch,''),COALESCE(t.github_issue_url,''),"
-        "COALESCE(t.github_pull_request_url,''),"
-        "t.planner_notes,t.blocked_reason,t.source_type,COALESCE(i.source_profile_identity,''),"
-        "COALESCE(i.source_task_id,''),"
-        "COALESCE(i.source_revision,''),i.source_created_at,i.source_updated_at,i.imported_at_utc,"
-        "COALESCE(t.linked_service_id,''),COALESCE(t.linked_build_profile_id,''),COALESCE(t.linked_test_profile_id,'') "
+        "SELECT %1 "
         "FROM planner_tasks t JOIN workspaces w ON w.id=t.workspace_id LEFT JOIN "
         "planner_import_records i ON i.task_id=t.id "
-        "WHERE t.workspace_id=? AND t.id=? AND w.account_id=?"));
+        "WHERE t.workspace_id=? AND t.id=? AND w.account_id=?").arg(taskProjection()));
     query.addBindValue(workspaceId);
     query.addBindValue(taskId);
     query.addBindValue(m_accountId.toString());
@@ -484,42 +529,7 @@ Result<PlannerTask> SqlPlannerRepository::getTask(const QString &workspaceId, co
         return sqlFailure<PlannerTask>(query, QStringLiteral("read Planner task"));
     if (!query.next())
         return missing<PlannerTask>(QStringLiteral("read Planner task"));
-    PlannerTask task;
-    task.id = query.value(0).toString();
-    task.workspaceId = query.value(1).toString();
-    task.title = query.value(2).toString();
-    task.description = query.value(3).toString();
-    task.completed = query.value(4).toBool();
-    task.status = domain::planner::plannerStatusFromName(query.value(5).toString())
-                      .value_or(PlannerStatus::Todo);
-    task.boardPosition = query.value(6).toLongLong();
-    task.createdAtUtc = readTimestamp(query.value(7));
-    task.updatedAtUtc = readTimestamp(query.value(8));
-    task.dueDate = readDate(query.value(9));
-    task.startDate = readDate(query.value(10));
-    task.priority = query.value(11).toString();
-    task.difficulty = query.value(12).toString();
-    task.revision = query.value(13).toLongLong();
-    if (!query.value(14).isNull())
-        task.estimatedMinutes = query.value(14).toLongLong();
-    task.actualTrackedMinutes = query.value(15).toLongLong();
-    task.milestoneId = query.value(16).toString();
-    task.gitBranch = query.value(17).toString();
-    task.githubIssueUrl = query.value(18).toString();
-    task.githubPullRequestUrl = query.value(19).toString();
-    task.notes = query.value(20).toString();
-    task.blockedReason = query.value(21).toString();
-    task.sourceType = query.value(22).toString();
-    task.sourceProfileIdentity = query.value(23).toString();
-    task.sourceTaskId = query.value(24).toString();
-    task.sourceRevision = query.value(25).toString();
-    task.sourceCreatedAt = query.value(26).toString();
-    task.sourceUpdatedAt = query.value(27).toString();
-    if (!query.value(28).isNull())
-        task.importedAtUtc = readTimestamp(query.value(28));
-    task.linkedServiceId = query.value(29).toString();
-    task.linkedBuildProfileId = query.value(30).toString();
-    task.linkedTestProfileId = query.value(31).toString();
+    PlannerTask task = decodeTaskProjection(query);
     query.finish();
 
     QSqlQuery details(m_database.database());
@@ -721,16 +731,10 @@ Result<QVector<PlannerTask>> SqlPlannerRepository::listTasks(const QString &work
         const QString inClause = placeholdersFor(batchIds.size());
         QSqlQuery rows(m_database.database());
         rows.prepare(QStringLiteral(
-            "SELECT t.id,t.workspace_id,t.title,t.description,t.is_completed,t.status,t.board_position,t."
-            "created_at_utc,t.updated_at_utc,t.due_date,t.start_date,t.priority,t.difficulty,t.revision,"
-            "t.estimated_minutes,t.actual_tracked_minutes,COALESCE(t.milestone_id,''),"
-            "COALESCE(t.git_branch,''),COALESCE(t.github_issue_url,''),"
-            "COALESCE(t.github_pull_request_url,''),t.planner_notes,t.blocked_reason,t.source_type,"
-            "COALESCE(i.source_profile_identity,''),COALESCE(i.source_task_id,''),"
-            "COALESCE(i.source_revision,''),i.source_created_at,i.source_updated_at,i.imported_at_utc,"
-            "COALESCE(t.linked_service_id,''),COALESCE(t.linked_build_profile_id,''),COALESCE(t.linked_test_profile_id,'') FROM planner_tasks t JOIN workspaces w ON w.id=t.workspace_id "
-            "LEFT JOIN planner_import_records i ON i.task_id=t.id WHERE t.workspace_id=? AND t.id IN (%1) "
-            "AND w.account_id=?").arg(inClause));
+            "SELECT %1 FROM planner_tasks t JOIN workspaces w ON w.id=t.workspace_id "
+            "LEFT JOIN planner_import_records i ON i.task_id=t.id "
+            "WHERE t.workspace_id=? AND t.id IN (%2) AND w.account_id=?")
+                        .arg(taskProjection(), inClause));
         rows.addBindValue(workspaceId);
         for (const auto& taskId : batchIds)
             rows.addBindValue(taskId);
@@ -739,42 +743,7 @@ Result<QVector<PlannerTask>> SqlPlannerRepository::listTasks(const QString &work
             return sqlFailure<QVector<PlannerTask>>(rows, QStringLiteral("list Planner tasks"));
         while (rows.next())
         {
-            PlannerTask task;
-            task.id = rows.value(0).toString();
-            task.workspaceId = rows.value(1).toString();
-            task.title = rows.value(2).toString();
-            task.description = rows.value(3).toString();
-            task.completed = rows.value(4).toBool();
-            task.status = domain::planner::plannerStatusFromName(rows.value(5).toString())
-                              .value_or(PlannerStatus::Todo);
-            task.boardPosition = rows.value(6).toLongLong();
-            task.createdAtUtc = readTimestamp(rows.value(7));
-            task.updatedAtUtc = readTimestamp(rows.value(8));
-            task.dueDate = readDate(rows.value(9));
-            task.startDate = readDate(rows.value(10));
-            task.priority = rows.value(11).toString();
-            task.difficulty = rows.value(12).toString();
-            task.revision = rows.value(13).toLongLong();
-            if (!rows.value(14).isNull())
-                task.estimatedMinutes = rows.value(14).toLongLong();
-            task.actualTrackedMinutes = rows.value(15).toLongLong();
-            task.milestoneId = rows.value(16).toString();
-            task.gitBranch = rows.value(17).toString();
-            task.githubIssueUrl = rows.value(18).toString();
-            task.githubPullRequestUrl = rows.value(19).toString();
-            task.notes = rows.value(20).toString();
-            task.blockedReason = rows.value(21).toString();
-            task.sourceType = rows.value(22).toString();
-            task.sourceProfileIdentity = rows.value(23).toString();
-            task.sourceTaskId = rows.value(24).toString();
-            task.sourceRevision = rows.value(25).toString();
-            task.sourceCreatedAt = rows.value(26).toString();
-            task.sourceUpdatedAt = rows.value(27).toString();
-            if (!rows.value(28).isNull())
-                task.importedAtUtc = readTimestamp(rows.value(28));
-            task.linkedServiceId = rows.value(29).toString();
-            task.linkedBuildProfileId = rows.value(30).toString();
-            task.linkedTestProfileId = rows.value(31).toString();
+            PlannerTask task = decodeTaskProjection(rows);
             tasksById.insert(task.id, std::move(task));
         }
         rows.finish();

@@ -191,14 +191,13 @@ Rectangle {
                     }
                 }
                 Repeater {
-                    model: [qsTr("Overview"), qsTr("Git"), qsTr("Services"), qsTr("Ports"), qsTr("Logs"), qsTr("Database"), qsTr("Notes"), qsTr("Files"), qsTr("Assistant"), qsTr("Build & Test"), qsTr("GitHub")]
+                    model: shellController.moduleNavigationItems
                     delegate: Rectangle {
-                        required property string modelData
-                        required property int index
-                        readonly property int moduleIndex: index < 8 ? index : index + 1
+                        required property var modelData
+                        readonly property int moduleIndex: modelData.routeId
                         Layout.fillWidth: true; height: 40; radius: 0
-                        Layout.topMargin: index === 8 ? 12 : 0
-                        Rectangle { visible: index === 8; anchors.bottom: parent.top; anchors.bottomMargin: 6; width: parent.width; height: 1; color: root.border }
+                        Layout.topMargin: modelData.dividerBefore ? 12 : 0
+                        Rectangle { visible: modelData.dividerBefore; anchors.bottom: parent.top; anchors.bottomMargin: 6; width: parent.width; height: 1; color: root.border }
                         color: root.selectedModule === moduleIndex ? root.accent : navHover.hovered ? root.hoverSurface : "transparent"
                         border.color: root.selectedModule === moduleIndex ? root.accent : navHover.hovered ? root.info : "transparent"
                         Behavior on color { ColorAnimation { duration: 130 } }
@@ -210,17 +209,17 @@ Rectangle {
                             Item { Layout.fillWidth: !root.moduleNavigationExpanded }
                             Text {
                                 font.family: Theme.fontFamily
-                                text: ["⌂", "⑂", "▷", "◉", "≡", "▤", "▧", "▱", "✦", "⚒", "⇄"][index]
+                                text: modelData.icon
                                 color: root.selectedModule === moduleIndex ? Theme.onAccent : root.info
                                 font.pixelSize: 18; Layout.preferredWidth: 22; horizontalAlignment: Text.AlignHCenter
                             }
-                            Text { font.family: Theme.fontFamily; visible: root.moduleNavigationExpanded; text: modelData; color: root.selectedModule === moduleIndex ? Theme.onAccent : root.text; font.pixelSize: 12; font.weight: root.selectedModule === moduleIndex ? Font.DemiBold : Font.Normal; Layout.fillWidth: true; elide: Text.ElideRight }
+                            Text { font.family: Theme.fontFamily; visible: root.moduleNavigationExpanded; text: modelData.title; color: root.selectedModule === moduleIndex ? Theme.onAccent : root.text; font.pixelSize: 12; font.weight: root.selectedModule === moduleIndex ? Font.DemiBold : Font.Normal; Layout.fillWidth: true; elide: Text.ElideRight }
                             Item { Layout.fillWidth: !root.moduleNavigationExpanded }
                         }
                         HoverHandler { id: navHover }
                         ToolTip.visible: navHover.hovered && !root.moduleNavigationExpanded
-                        ToolTip.text: modelData
-                        TapHandler { onTapped: shellController.selectQuickModule(moduleIndex) }
+                        ToolTip.text: modelData.title
+                        TapHandler { onTapped: shellController.selectQuickModule(modelData.routeId) }
                     }
                 }
                 Item { Layout.fillHeight: true }
@@ -243,7 +242,7 @@ Rectangle {
                     ShellButton { text: "›  " + qsTr("Open Terminal"); primary: true; onClicked: shellController.openQuickTerminal() }
                     ShellButton { text: "↻  " + qsTr("Restart Services"); primary: true; onClicked: shellController.restartQuickServices() }
                     ShellButton { visible: root.width > 1180; text: "▱  " + qsTr("Open Folder"); onClicked: shellController.openQuickFolder() }
-                    ShellButton { visible: root.width > 1180; text: "✦  " + qsTr("Assistant"); onClicked: shellController.selectQuickModule(9) }
+                    ShellButton { visible: root.width > 1180; text: "✦  " + qsTr("Assistant"); onClicked: shellController.selectQuickModule(shellController.assistantNavigationRoute) }
                 }
             }
             Flickable {

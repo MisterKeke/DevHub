@@ -16,6 +16,7 @@ class QPushButton;
 class QPlainTextEdit;
 class QTableWidget;
 class QTabWidget;
+class QVBoxLayout;
 namespace devhub::application::github { class GitHubService; }
 namespace devhub::application::settings { class SettingsService; }
 namespace devhub::application::planner { class PlannerService; }
@@ -47,6 +48,7 @@ private:
     void loadDetails(int number);
     void clearDetails();
     void clearHistory();
+    void buildDetailTabs(QWidget* right, QVBoxLayout* detailLayout);
     void loadCurrentTab();
     void renderOverview(const application::github::GitHubPullRequest& pullRequest);
     void renderSection(application::github::GitHubPullRequestSection section,

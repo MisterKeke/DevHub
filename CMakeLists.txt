@@ -114,64 +114,6 @@ target_link_libraries(devhub_core
     PRIVATE project_warnings Qt6::Core
 )
 
-set(DEVHUB_ASSISTANT_SOURCES
-    src/application/assistant/ICodexExecutableProbe.h
-    src/application/assistant/ICodexClient.h
-    src/application/assistant/IConversationRepository.h
-    src/infrastructure/assistant/SqlConversationRepository.h
-    src/infrastructure/assistant/SqlConversationRepository.cpp
-    src/application/assistant/AssistantController.h
-    src/application/assistant/AssistantController.cpp
-    src/application/assistant/AssistantTypes.h
-    src/application/assistant/CodexCompatibility.h
-    src/application/assistant/AssistantToolRegistry.h
-    src/application/assistant/AssistantToolRegistry.cpp
-    src/application/assistant/AssistantToolHandlers.h
-    src/application/assistant/AssistantToolHandlers.cpp
-    src/application/assistant/AssistantToolRuntime.h
-    src/application/assistant/AssistantToolRuntime.cpp
-    src/application/assistant/SomethingTasksResponse.h
-    src/application/assistant/SomethingTasksResponse.cpp
-    src/infrastructure/assistant/SomethingTasksReader.h
-    src/infrastructure/assistant/SomethingTasksReader.cpp
-    src/application/assistant/AssistantApprovalCoordinator.h
-    src/application/assistant/AssistantApprovalCoordinator.cpp
-    src/application/assistant/ICodexTransport.h
-    src/infrastructure/codex/CodexExecutableLocator.h
-    src/infrastructure/codex/CodexExecutableLocator.cpp
-    src/infrastructure/codex/CodexVersionSupport.h
-    src/infrastructure/codex/CodexVersionSupport.cpp
-    src/infrastructure/codex/CodexProtocolCodec.h
-    src/infrastructure/codex/CodexProtocolCodec.cpp
-    src/infrastructure/codex/CodexWriteQueue.h
-    src/infrastructure/codex/CodexWriteQueue.cpp
-    src/infrastructure/codex/CodexProcess.h
-    src/infrastructure/codex/CodexProcess.cpp
-    src/infrastructure/codex/CodexClient.h
-    src/infrastructure/codex/CodexClient.cpp
-    src/infrastructure/codex/CodexRuntimeProfile.h
-    src/infrastructure/codex/CodexRuntimeProfile.cpp
-    src/infrastructure/codex/CodexWireContract.h
-    src/infrastructure/codex/CodexWireContract.cpp
-    src/infrastructure/codex/CodexProtocolProfile.h
-    src/infrastructure/codex/CodexProtocolProfile.cpp
-    src/infrastructure/codex/CodexSchemaSurface.h
-    src/infrastructure/codex/CodexSchemaSurface.cpp
-    src/infrastructure/codex/CodexSchemaInspector.h
-    src/infrastructure/codex/CodexSchemaInspector.cpp
-    src/infrastructure/codex/CodexBehaviorVerifier.h
-    src/infrastructure/codex/CodexBehaviorVerifier.cpp
-    src/infrastructure/codex/CodexProcessTree.h
-    src/infrastructure/codex/CodexProcessTree.cpp
-    src/application/git/GitExecutableLocator.cpp
-    src/application/git/GitCommandRunner.cpp
-    src/application/git/GitStatusParser.cpp
-    src/application/git/GitRepositoryLocator.cpp
-    src/application/git/GitService.cpp
-    resources/codex_contracts.qrc
-    resources/codex_verification.qrc
-)
-
 add_library(devhub_file_services STATIC
     src/application/files/WorkspaceFilePolicy.h
     src/application/files/WorkspaceFilePolicy.cpp
@@ -191,6 +133,7 @@ add_library(devhub_github STATIC
     src/application/github/GitHubTypes.cpp
     src/application/github/GitHubRepositoryResolver.cpp
     src/application/github/GitHubService.cpp
+    src/application/github/GitHubServiceAuth.cpp
     src/application/github/GitHubMonitorService.cpp
     src/infrastructure/github/WindowsCredentialStore.cpp
     src/infrastructure/github/WindowsCredentialStore.h)
@@ -200,23 +143,7 @@ if(WIN32)
     target_link_libraries(devhub_github PRIVATE advapi32)
 endif()
 
-function(configure_devhub_assistant target)
-    target_include_directories(${target} PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
-    target_link_libraries(${target} PUBLIC project_options devhub_core devhub_settings devhub_file_services devhub_services devhub_workspaces Qt6::Core
-        PRIVATE project_warnings devhub_database Qt6::Sql)
-endfunction()
-
-add_library(devhub_assistant STATIC ${DEVHUB_ASSISTANT_SOURCES})
-configure_devhub_assistant(devhub_assistant)
-
-if(DEVHUB_BUILD_LIVE_ASSISTANT_TESTS)
-    # Keep the development inference-validation policy out of the production
-    # library and app even when the dedicated opt-in test target is enabled.
-    add_library(devhub_assistant_live_validation STATIC ${DEVHUB_ASSISTANT_SOURCES})
-    configure_devhub_assistant(devhub_assistant_live_validation)
-    target_compile_definitions(devhub_assistant_live_validation PRIVATE
-        DEVHUB_ASSISTANT_LIVE_VALIDATION_BUILD=1)
-endif()
+include(cmake/DevHubAssistant.cmake)
 
 add_library(devhub_database STATIC
     src/application/databases/DatabaseTypes.cpp
@@ -229,6 +156,7 @@ add_library(devhub_database STATIC
     src/infrastructure/database/NativeSqliteQueryExecutor.cpp
     src/infrastructure/database/DatabaseConnectionName.cpp
     src/infrastructure/database/InternalDatabaseManager.cpp
+    src/infrastructure/database/MigrationCatalog.cpp
     src/infrastructure/database/SqlErrorMapper.cpp
     src/infrastructure/database/SqlTransactionGuard.cpp
 )
@@ -350,8 +278,10 @@ add_library(devhub_buildtest STATIC
     src/application/buildtest/BuildSystemDetector.cpp
     src/application/buildtest/BuildResultParser.cpp
     src/application/buildtest/BuildExecutionCoordinator.cpp
+    src/application/buildtest/BuildRunnerResolver.cpp
     src/infrastructure/buildtest/SqlBuildHistoryRepository.cpp
     src/presentation/buildtest/BuildTestPage.cpp
+    src/presentation/buildtest/BuildTestPageWorkflows.cpp
 )
 target_include_directories(devhub_buildtest PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(devhub_buildtest PUBLIC project_options devhub_core devhub_database devhub_workspaces devhub_services Qt6::Core Qt6::Sql Qt6::Widgets
@@ -367,6 +297,7 @@ add_executable(devhub WIN32
     src/app/RecoveryModeWindow.cpp
     src/app/main.cpp
     src/app/RuntimeCheck.cpp
+    src/app/RuntimeCheckFixtures.h
     src/presentation/theme/ThemeManager.cpp
     src/presentation/theme/ThemePalette.cpp
     src/presentation/theme/ThemeProxyStyle.cpp
@@ -376,11 +307,20 @@ add_executable(devhub WIN32
     src/presentation/widgets/ReusableWidgets.cpp
     src/presentation/widgets/SafeMarkdownBrowser.cpp
     src/presentation/assistant/AssistantPage.cpp
+    src/presentation/assistant/AssistantPageTranscript.cpp
     src/presentation/shell/MainWindow.cpp
+    src/presentation/shell/MainWindowPlannerConnections.cpp
+    src/presentation/shell/MainWindowPlannerServices.cpp
+    src/presentation/shell/MainWindowWorkspaceActions.cpp
+    src/presentation/shell/ModuleNavigation.h
     src/presentation/overview/OverviewPage.cpp
     src/presentation/overview/planner/PlannerTaskModel.cpp
+    src/presentation/overview/planner/PlannerGitActivityScanner.h
+    src/presentation/overview/planner/PlannerGitActivityScanner.cpp
     src/presentation/overview/planner/PlannerController.cpp
     src/presentation/overview/planner/PlannerImportController.h
+    src/presentation/overview/planner/PlannerImportStreamer.h
+    src/presentation/overview/planner/PlannerImportStreamer.cpp
     src/presentation/overview/planner/PlannerImportController.cpp
     src/presentation/commands/CommandPaletteDialog.cpp
     src/presentation/settings/SettingsWindow.cpp
@@ -394,7 +334,9 @@ add_executable(devhub WIN32
     src/presentation/notifications/NotificationCenterDialog.cpp
     src/presentation/notifications/ToastManager.cpp
     src/presentation/git/GitPage.cpp
+    src/presentation/git/GitPagePush.cpp
     src/presentation/git/GitHubPullRequestsPanel.cpp
+    src/presentation/git/GitHubPullRequestsPanelDetails.cpp
     src/presentation/git/GitHubPullRequestsPanel.h
     src/presentation/services/ServicePage.cpp
     src/presentation/ports/PortPage.cpp
@@ -402,8 +344,11 @@ add_executable(devhub WIN32
     src/presentation/logs/LogsPage.cpp
     src/presentation/logs/LogLineModel.cpp
     src/presentation/databases/DatabasePage.cpp
+    src/presentation/databases/DatabasePageSql.cpp
+    src/presentation/databases/DatabasePageSession.cpp
     src/presentation/databases/DatabaseTableModel.cpp
     src/presentation/notes/NotesPage.cpp
+    src/presentation/notes/NotesPageRecovery.cpp
     src/presentation/files/FileBrowserController.cpp
     src/presentation/files/FileBrowserPage.cpp
     src/infrastructure/notes/NotesRepository.cpp
@@ -453,46 +398,7 @@ target_link_libraries(devhub PRIVATE
     Qt6::Svg
     Qt6::Concurrent
 )
-set_source_files_properties(
-    resources/qml/Authentication.qml PROPERTIES QT_RESOURCE_ALIAS Authentication.qml)
-set_source_files_properties(resources/qml/MainShell.qml PROPERTIES QT_RESOURCE_ALIAS MainShell.qml)
-set_source_files_properties(resources/qml/PlannerPanel.qml PROPERTIES QT_RESOURCE_ALIAS PlannerPanel.qml)
-set_source_files_properties(resources/qml/Theme.qml PROPERTIES
-    QT_RESOURCE_ALIAS Theme.qml QT_QML_SINGLETON_TYPE TRUE)
-set_source_files_properties(resources/qml/BrandMark.qml PROPERTIES QT_RESOURCE_ALIAS BrandMark.qml)
-set_source_files_properties(resources/qml/DarkField.qml PROPERTIES QT_RESOURCE_ALIAS DarkField.qml)
-set_source_files_properties(resources/qml/PinkButton.qml PROPERTIES QT_RESOURCE_ALIAS PinkButton.qml)
-set_source_files_properties(resources/qml/PasswordField.qml PROPERTIES QT_RESOURCE_ALIAS PasswordField.qml)
-set_source_files_properties(resources/qml/LockMark.qml PROPERTIES QT_RESOURCE_ALIAS LockMark.qml)
-set_source_files_properties(resources/qml/ShellButton.qml PROPERTIES QT_RESOURCE_ALIAS ShellButton.qml)
-qt_add_qml_module(devhub
-    URI DevHub
-    VERSION 1.0
-    DEPENDENCIES QtQuick.Controls QtQuick.Layouts
-    QML_FILES
-        resources/qml/Authentication.qml
-        resources/qml/MainShell.qml
-        resources/qml/PlannerPanel.qml
-        resources/qml/Theme.qml
-        resources/qml/BrandMark.qml
-        resources/qml/DarkField.qml
-        resources/qml/PinkButton.qml
-        resources/qml/PasswordField.qml
-        resources/qml/LockMark.qml
-        resources/qml/ShellButton.qml
-)
-qt_import_qml_plugins(devhub)
-
-# Qt's generated QML cache code can instantiate unreachable branches in Qt
-# headers under MSVC /O2. Keep /W4 and /WX for application sources and suppress
-# only C4702 in the generated cache compilation units.
-get_target_property(_devhub_sources devhub SOURCES)
-foreach(_devhub_source IN LISTS _devhub_sources)
-    if(_devhub_source MATCHES "/\\.rcc/qmlcache/.*\\.cpp$")
-        set_property(SOURCE "${_devhub_source}" APPEND PROPERTY COMPILE_OPTIONS
-            "$<$<CXX_COMPILER_ID:MSVC>:/wd4702>")
-    endif()
-endforeach()
+include(cmake/DevHubQml.cmake)
 
 if(WIN32)
     target_link_libraries(devhub PRIVATE shell32)

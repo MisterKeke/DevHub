@@ -1,4 +1,5 @@
 #include "MainWindow.h"
+#include "ModuleNavigation.h"
 
 #include "../authentication/AuthenticationWidgets.h"
 #include "../authentication/ChangePasswordDialog.h"
@@ -104,7 +105,7 @@ public:
     void paint(QPainter* painter, const QStyleOptionViewItem& option, const QModelIndex& index) const override
     {
         auto adjusted = option;
-        if (index.row() == 9) {
+        if (index.data(Qt::UserRole + 1).toBool()) {
             painter->save(); painter->setPen(option.palette.mid().color());
             painter->drawLine(option.rect.topLeft(), option.rect.topRight()); painter->restore();
             adjusted.rect.adjust(0, 6, 0, 0);
@@ -112,6 +113,58 @@ public:
         QStyledItemDelegate::paint(painter, adjusted, index);
     }
 };
+
+const ModuleNavigationEntry* moduleEntry(ModuleRoute route)
+{
+    const auto found = std::find_if(ModuleNavigationEntries.cbegin(), ModuleNavigationEntries.cend(),
+        [route](const ModuleNavigationEntry& entry) { return entry.route == route; });
+    return found == ModuleNavigationEntries.cend() ? nullptr : &*found;
+}
+
+QString moduleTitle(ModuleRoute route)
+{
+    const auto* entry = moduleEntry(route);
+    return entry ? MainWindow::tr(entry->title) : QString{};
+}
+
+IconName nativeIconFor(ModuleRoute route)
+{
+    switch (route) {
+    case ModuleRoute::Overview: return IconName::Dashboard;
+    case ModuleRoute::Git: return IconName::Git;
+    case ModuleRoute::Services: return IconName::Services;
+    case ModuleRoute::Ports: return IconName::Ports;
+    case ModuleRoute::Logs: return IconName::Logs;
+    case ModuleRoute::Database: return IconName::Database;
+    case ModuleRoute::Notes: return IconName::Notes;
+    case ModuleRoute::Files: return IconName::Folder;
+    case ModuleRoute::Settings: return IconName::Settings;
+    case ModuleRoute::Assistant: return IconName::Assistant;
+    case ModuleRoute::BuildTest: return IconName::Project;
+    case ModuleRoute::GitHub: return IconName::PullRequest;
+    }
+    return IconName::Dashboard;
+}
+
+application::commands::CommandCategory commandCategoryFor(ModuleRoute route)
+{
+    using Category = application::commands::CommandCategory;
+    switch (route) {
+    case ModuleRoute::Git: return Category::Git;
+    case ModuleRoute::Services: return Category::Services;
+    case ModuleRoute::Ports: return Category::Ports;
+    case ModuleRoute::Logs: return Category::Logs;
+    case ModuleRoute::Database: return Category::Database;
+    case ModuleRoute::Notes: return Category::Notes;
+    case ModuleRoute::Files: return Category::Files;
+    case ModuleRoute::Settings: return Category::Settings;
+    case ModuleRoute::BuildTest: return Category::BuildTest;
+    case ModuleRoute::Overview:
+    case ModuleRoute::Assistant:
+    case ModuleRoute::GitHub: return Category::Navigation;
+    }
+    return Category::Navigation;
+}
 
 class PlannerTaskSearchProvider final : public application::commands::CachedSearchProvider {
 public:
@@ -293,73 +346,34 @@ MainWindow::MainWindow(application::authentication::SessionController& session,
     moduleList->setObjectName(QStringLiteral("moduleNavigationList"));
     moduleList->setAccessibleName(tr("Modules"));
     moduleList->setFrameShape(QFrame::NoFrame);
-    moduleList->addItem(new QListWidgetItem(IconLoader::icon(IconName::Dashboard,
-                                                              ThemePalette::color(ColorToken::TextSecondary),
-                                                              18), tr("Overview")));
-    moduleList->addItem(new QListWidgetItem(IconLoader::icon(IconName::Git,
-                                                              ThemePalette::color(ColorToken::TextSecondary),
-                                                              18), tr("Git")));
-    moduleList->addItem(new QListWidgetItem(IconLoader::icon(IconName::Services,
-                                                              ThemePalette::color(ColorToken::TextSecondary),
-                                                              18), tr("Services")));
-    moduleList->addItem(new QListWidgetItem(IconLoader::icon(IconName::Ports,
-                                                              ThemePalette::color(ColorToken::TextSecondary),
-                                                              18), tr("Ports")));
-    moduleList->addItem(new QListWidgetItem(IconLoader::icon(IconName::Logs,
-                                                              ThemePalette::color(ColorToken::TextSecondary),
-                                                              18), tr("Logs")));
-    moduleList->addItem(new QListWidgetItem(IconLoader::icon(IconName::Database,
-                                                              ThemePalette::color(ColorToken::TextSecondary),
-                                                              18), tr("Database")));
-    moduleList->addItem(new QListWidgetItem(IconLoader::icon(IconName::Notes,
-                                                              ThemePalette::color(ColorToken::TextSecondary),
-                                                              18), tr("Notes")));
-    moduleList->addItem(new QListWidgetItem(IconLoader::icon(IconName::Folder,
-                                                              ThemePalette::color(ColorToken::TextSecondary),
-                                                              18), tr("Files")));
-    moduleList->addItem(new QListWidgetItem(IconLoader::icon(IconName::Settings,
-                                                              ThemePalette::color(ColorToken::TextSecondary),
-                                                              18), tr("Settings")));
-    moduleList->addItem(new QListWidgetItem(IconLoader::icon(IconName::Assistant,
-                                                              ThemePalette::color(ColorToken::TextSecondary),
-                                                              18), tr("Assistant")));
-    moduleList->addItem(new QListWidgetItem(IconLoader::icon(IconName::Project,
-                                                              ThemePalette::color(ColorToken::TextSecondary),
-                                                              18), tr("Build & Test")));
-    moduleList->addItem(new QListWidgetItem(IconLoader::icon(IconName::PullRequest,
-                                                              ThemePalette::color(ColorToken::TextSecondary),
-                                                              18), tr("GitHub")));
+    for (const auto& entry : ModuleNavigationEntries) {
+        auto* item = new QListWidgetItem(
+            IconLoader::icon(nativeIconFor(entry.route), ThemePalette::color(ColorToken::TextSecondary), 18),
+            moduleTitle(entry.route));
+        item->setData(Qt::UserRole, moduleRouteId(entry.route));
+        item->setData(Qt::UserRole + 1, entry.dividerBefore);
+        if (entry.route == ModuleRoute::Assistant) item->setSizeHint(QSize(120, 46));
+        moduleList->addItem(item);
+    }
     moduleList->setItemDelegate(new ModuleNavigationDelegate(moduleList));
-    moduleList->item(9)->setSizeHint(QSize(120, 46));
     moduleList->setCurrentRow(0);
     navigationLayout->addWidget(moduleList, 1);
 
     m_commandRegistry = new application::commands::CommandRegistry(this);
-    const QStringList navigationIds{QStringLiteral("nav.overview"), QStringLiteral("nav.git"),
-        QStringLiteral("nav.services"), QStringLiteral("nav.ports"), QStringLiteral("nav.logs"),
-        QStringLiteral("nav.database"), QStringLiteral("nav.notes"), QStringLiteral("nav.files"),
-        QStringLiteral("nav.settings"), QStringLiteral("nav.assistant"), QStringLiteral("nav.build-test"),
-        QStringLiteral("nav.github")};
-    const QStringList navigationTitles{tr("Overview"), tr("Git"), tr("Services"), tr("Ports"),
-        tr("Logs"), tr("Database"), tr("Notes"), tr("Files"), tr("Settings"), tr("Assistant"),
-        tr("Build & Test"), tr("GitHub")};
-    for (int row = 0; row < navigationIds.size(); ++row) {
-        if (row == presentation::assistant::AssistantNavigation::Index) {
+    for (const auto& entry : ModuleNavigationEntries) {
+        const QString title = moduleTitle(entry.route);
+        if (entry.route == presentation::assistant::AssistantNavigation::Route) {
             presentation::assistant::AssistantNavigation::registerCommand(*m_commandRegistry,
                 [this](int index) { selectQuickModule(index); });
             continue;
         }
-        using Category = application::commands::CommandCategory;
-        const auto category = row == 1 ? Category::Git : row == 2 ? Category::Services
-            : row == 3 ? Category::Ports : row == 4 ? Category::Logs
-            : row == 5 ? Category::Database : row == 6 ? Category::Notes
-            : row == 7 ? Category::Files : row == 8 ? Category::Settings : row == 10 ? Category::BuildTest : Category::Navigation;
-        m_commandRegistry->addCommand(navigationIds[row], navigationTitles[row], category,
-            [this, row] {
-                if (row == 8) openQuickSettings();
-                else selectQuickModule(row);
+        m_commandRegistry->addCommand(QString::fromLatin1(entry.commandId), title,
+            commandCategoryFor(entry.route),
+            [this, route = entry.route] {
+                if (route == ModuleRoute::Settings) openQuickSettings();
+                else selectQuickModule(moduleRouteId(route));
             }, {},
-            tr("Open the %1 module").arg(navigationTitles[row]), {navigationTitles[row].toLower()});
+            tr("Open the %1 module").arg(title), {title.toLower()});
     }
     using CommandCategory = application::commands::CommandCategory;
     const auto plannerAvailability = [](const application::commands::CommandContext& context) {
@@ -367,23 +381,23 @@ MainWindow::MainWindow(application::authentication::SessionController& session,
             context.hasWorkspace ? QString{} : QObject::tr("Select a workspace and sign in to use Planner.")};
     };
     m_commandRegistry->addCommand(QStringLiteral("planner.create-task"), tr("Planner: Create task"),
-        CommandCategory::Workspace, [this] { selectQuickModule(0); m_plannerController->setCollapsed(false); m_plannerController->requestCreateTask(); },
+        CommandCategory::Workspace, [this] { selectQuickModule(moduleRouteId(ModuleRoute::Overview)); m_plannerController->setCollapsed(false); m_plannerController->requestCreateTask(); },
         plannerAvailability, tr("Create a task in the active workspace"), {QStringLiteral("task"), QStringLiteral("new")});
     m_commandRegistry->addCommand(QStringLiteral("planner.find-task"), tr("Planner: Find task"),
-        CommandCategory::Workspace, [this] { selectQuickModule(0); m_plannerController->setCollapsed(false); m_plannerController->requestFocusSearch(); },
+        CommandCategory::Workspace, [this] { selectQuickModule(moduleRouteId(ModuleRoute::Overview)); m_plannerController->setCollapsed(false); m_plannerController->requestFocusSearch(); },
         plannerAvailability, tr("Focus Planner task search"), {QStringLiteral("task"), QStringLiteral("search")});
     m_commandRegistry->addCommand(QStringLiteral("planner.show-overdue"), tr("Planner: Show overdue tasks"),
-        CommandCategory::Workspace, [this] { selectQuickModule(0); m_plannerController->setCollapsed(false); m_plannerController->setOverdueFilter(1); },
+        CommandCategory::Workspace, [this] { selectQuickModule(moduleRouteId(ModuleRoute::Overview)); m_plannerController->setCollapsed(false); m_plannerController->setOverdueFilter(1); },
         plannerAvailability, tr("Filter Planner to overdue tasks"), {QStringLiteral("due"), QStringLiteral("late")});
     m_commandRegistry->addCommand(QStringLiteral("planner.show-in-progress"), tr("Planner: Show in-progress tasks"),
-        CommandCategory::Workspace, [this] { selectQuickModule(0); m_plannerController->setCollapsed(false); m_plannerController->setStatusFilter(QStringLiteral("in_progress")); },
+        CommandCategory::Workspace, [this] { selectQuickModule(moduleRouteId(ModuleRoute::Overview)); m_plannerController->setCollapsed(false); m_plannerController->setStatusFilter(QStringLiteral("in_progress")); },
         plannerAvailability, tr("Filter Planner to tasks in progress"), {QStringLiteral("active"), QStringLiteral("working")});
     m_commandRegistry->addCommand(QStringLiteral("planner.toggle"), tr("Planner: Expand or collapse"),
-        CommandCategory::Workspace, [this] { selectQuickModule(0); m_plannerController->setCollapsed(!m_plannerController->collapsed()); },
+        CommandCategory::Workspace, [this] { selectQuickModule(moduleRouteId(ModuleRoute::Overview)); m_plannerController->setCollapsed(!m_plannerController->collapsed()); },
         plannerAvailability, tr("Toggle the embedded Planner"), {QStringLiteral("planner"), QStringLiteral("overview")});
     m_commandRegistry->addPayloadCommand(QStringLiteral("planner.open-task"), tr("Planner: Open task"),
         CommandCategory::Workspace, [this](const QVariant& payload) {
-            selectQuickModule(0); m_plannerController->setCollapsed(false);
+            selectQuickModule(moduleRouteId(ModuleRoute::Overview)); m_plannerController->setCollapsed(false);
             if (payload.toString().isEmpty()) m_plannerController->requestFocusSearch();
             else m_plannerController->requestOpenTask(payload.toString());
         }, plannerAvailability, tr("Open task details from Planner search"),
@@ -557,24 +571,13 @@ MainWindow::MainWindow(application::authentication::SessionController& session,
             m_githubMonitor->setTarget(workspaceId,
                 application::github::GitHubRepository{remoteName, owner, name});
         });
-    connect(m_plannerController,
-        &devhub::presentation::overview::planner::PlannerController::openGitCommitRequested,
-        this, [this, gitPage](const QString& sha) {
-            gitPage->focusCommit(sha);
-            selectQuickModule(1);
-        });
-    connect(m_plannerController,
-        &devhub::presentation::overview::planner::PlannerController::openGitBranchRequested,
-        this, [this, gitPage](const QString& branch) {
-            gitPage->focusBranch(branch);
-            selectQuickModule(1);
-        });
+    connectPlannerGitActions(gitPage);
     connect(githubPage, &devhub::presentation::git::GitHubPullRequestsPanel::openPlannerTaskRequested, this,
         [this](const QString& taskId) {
             if (!m_workspaceContext.activeWorkspace()) return;
             const QString workspaceId = m_workspaceContext.activeWorkspace()->id().toString();
             if (!plannerWorkspaceAuthorized(workspaceId)) return;
-            selectQuickModule(0);
+            selectQuickModule(moduleRouteId(ModuleRoute::Overview));
             m_plannerController->setCollapsed(false);
             m_plannerController->requestOpenTask(taskId);
         });
@@ -595,137 +598,7 @@ MainWindow::MainWindow(application::authentication::SessionController& session,
     connect(servicePage, &devhub::presentation::services::ServicePage::definitionsChanged,
             this, [this] { refreshPlannerServiceOptions(m_workspaceContext.activeWorkspace()
                 ? m_workspaceContext.activeWorkspace()->id().toString() : QString{}); });
-    connect(m_plannerController, &devhub::presentation::overview::planner::PlannerController::openWorkspaceFolderRequested,
-            this, [this](const QString& workspaceId) {
-        if (!plannerWorkspaceAuthorized(workspaceId)) return;
-        const auto active = m_workspaceContext.activeWorkspace();
-        const QString path = active->path().canonicalPath();
-        if (!QDir(path).exists() || !QDesktopServices::openUrl(QUrl::fromLocalFile(path)))
-            statusBar()->showMessage(tr("The workspace folder could not be opened."), 5000);
-    });
-    connect(m_plannerController, &devhub::presentation::overview::planner::PlannerController::openWorkspaceNotesRequested,
-            this, [this](const QString& workspaceId) {
-        if (plannerWorkspaceAuthorized(workspaceId)) selectQuickModule(6);
-    });
-    connect(m_plannerController, &devhub::presentation::overview::planner::PlannerController::openLinkedNoteRequested,
-            this, [this](const QString& workspaceId, const QString& taskId, const QString& noteId) {
-        if (!plannerWorkspaceAuthorized(workspaceId) || !m_notesPage
-            || m_notesPage->workspaceId() != workspaceId) {
-            statusBar()->showMessage(tr("Sign in and select the linked note's workspace before opening it."), 5000);
-            return;
-        }
-        const auto task = m_plannerController->taskDetails(taskId);
-        if (task.value(QStringLiteral("taskId")).toString() != taskId
-            || !m_notesPage->openNoteById(noteId)) {
-            statusBar()->showMessage(tr("The note could not be opened. Resolve any pending Notes editor change and try again."), 6000);
-            return;
-        }
-        selectQuickModule(6);
-    });
-    connect(m_plannerController, &devhub::presentation::overview::planner::PlannerController::createAndLinkNoteRequested,
-            this, [this](const QString& workspaceId, const QString& taskId) {
-        if (!plannerWorkspaceAuthorized(workspaceId) || !m_notesPage
-            || m_notesPage->workspaceId() != workspaceId
-            || m_plannerController->taskDetails(taskId).isEmpty()) {
-            statusBar()->showMessage(tr("Sign in and select the task's workspace before creating a linked note."), 5000);
-            return;
-        }
-        selectQuickModule(6);
-        m_notesPage->createNoteForPlannerTask(workspaceId, taskId);
-    });
-    connect(m_plannerController, &devhub::presentation::overview::planner::PlannerController::openGitModuleRequested,
-            this, [this](const QString& workspaceId) {
-        if (plannerWorkspaceAuthorized(workspaceId)) selectQuickModule(1);
-    });
-    connect(m_plannerController, &devhub::presentation::overview::planner::PlannerController::openLinkedServiceRequested,
-            this, [this, servicePage](const QString& workspaceId, const QString& serviceId) {
-        if (!plannerWorkspaceAuthorized(workspaceId)) return;
-        const auto definitions = m_serviceRepository.list(workspaceId);
-        if (!definitions) { statusBar()->showMessage(definitions.error().userMessage, 5000); return; }
-        const auto found = std::find_if(definitions.value().cbegin(), definitions.value().cend(),
-            [&serviceId](const auto& item) { return item.id == serviceId; });
-        if (found == definitions.value().cend()) { statusBar()->showMessage(tr("The linked service is no longer configured."), 5000); return; }
-        selectQuickModule(2); servicePage->focusService(serviceId);
-    });
-    connect(m_plannerController, &devhub::presentation::overview::planner::PlannerController::openLinkedServiceLogsRequested,
-            this, [this, logsPage](const QString& workspaceId, const QString& serviceId) {
-        if (!plannerWorkspaceAuthorized(workspaceId)) return;
-        const auto definitions = m_serviceRepository.list(workspaceId);
-        if (!definitions) { statusBar()->showMessage(definitions.error().userMessage, 5000); return; }
-        const bool configured = std::any_of(definitions.value().cbegin(), definitions.value().cend(),
-            [&serviceId](const auto& item) { return item.id == serviceId; });
-        if (!configured) { statusBar()->showMessage(tr("The linked service is no longer configured."), 5000); return; }
-        selectQuickModule(4); logsPage->focusService(serviceId);
-    });
-    connect(m_plannerController, &devhub::presentation::overview::planner::PlannerController::runLinkedBuildProfileRequested,
-            this, [this](const QString& workspaceId, const QString& taskId, const QString& profileId, bool testAction) {
-        if (!plannerWorkspaceAuthorized(workspaceId) || !m_buildTestPage) return;
-        const auto profiles = m_buildHistory.profiles(workspaceId);
-        if (!profiles) { statusBar()->showMessage(profiles.error().userMessage, 5000); return; }
-        const auto availableProfiles = profiles.value();
-        const auto it = std::find_if(availableProfiles.cbegin(), availableProfiles.cend(),
-            [&profileId, testAction](const auto& profile) { return profile.id == profileId && profile.testAction == testAction; });
-        if (it == availableProfiles.cend()) { statusBar()->showMessage(tr("The linked profile is unavailable in the active workspace."), 5000); return; }
-        selectQuickModule(10);
-        m_buildTestPage->runAssociatedProfile(profileId, taskId, testAction);
-    });
-    connect(m_plannerController, &devhub::presentation::overview::planner::PlannerController::viewLastBuildTestResultRequested,
-            this, [this](const QString& workspaceId, const QString& taskId) {
-        if (!plannerWorkspaceAuthorized(workspaceId) || !m_buildTestPage) return;
-        selectQuickModule(10);
-        m_buildTestPage->viewLastTaskResult(taskId);
-    });
-    connect(m_plannerController, &devhub::presentation::overview::planner::PlannerController::startLinkedServiceRequested,
-            this, [this](const QString& workspaceId, const QString& taskId, const QString& serviceId) {
-        if (!plannerWorkspaceAuthorized(workspaceId)) {
-            statusBar()->showMessage(tr("Sign in and select the task's workspace before starting its service."), 5000); return;
-        }
-        const auto definitions = m_serviceRepository.list(workspaceId);
-        if (!definitions) { statusBar()->showMessage(definitions.error().userMessage, 5000); return; }
-        const auto found = std::find_if(definitions.value().cbegin(), definitions.value().cend(),
-            [&serviceId, &workspaceId](const auto& item) { return item.id == serviceId && item.workspaceId == workspaceId; });
-        if (found == definitions.value().cend()) { statusBar()->showMessage(tr("The linked service is no longer configured for this workspace."), 5000); return; }
-        if (m_pendingPlannerServiceStarts.contains(serviceId)) {
-            statusBar()->showMessage(tr("This task's service is already starting."), 4000); return;
-        }
-        for (const auto& state : m_serviceCoordinator.states()) {
-            if (state.definition.id == serviceId && state.definition.workspaceId == workspaceId
-                && (state.lifecycle == application::services::ServiceLifecycleState::Starting
-                    || state.lifecycle == application::services::ServiceLifecycleState::Running
-                    || state.lifecycle == application::services::ServiceLifecycleState::Stopping)) {
-                statusBar()->showMessage(tr("The linked service is already active."), 4000); return;
-            }
-        }
-        const QString logReference = QStringLiteral("service:%1:stdout").arg(serviceId);
-        auto run = m_plannerController->beginLinkedServiceAction(taskId, serviceId, logReference);
-        if (!run) { statusBar()->showMessage(m_plannerController->error(), 5000); return; }
-        const quint64 actionIdentity = m_serviceCoordinator.nextActionIdentity();
-        m_pendingPlannerServiceStarts.insert(serviceId, PendingPlannerServiceStart{
-            workspaceId, taskId, serviceId, run->id, found->name, actionIdentity});
-        const auto active = m_workspaceContext.activeWorkspace();
-        const auto started = m_serviceCoordinator.start(*found, active->path().canonicalPath());
-        if (!started) {
-            auto state = application::services::ServiceRuntimeState{};
-            state.definition = *found; state.actionIdentity = actionIdentity;
-            state.lifecycle = application::services::ServiceLifecycleState::Failed;
-            state.error = started.error().userMessage;
-            handlePlannerServiceState(serviceId, state);
-            return;
-        }
-        statusBar()->showMessage(tr("Starting %1 for the selected Planner task…").arg(found->name), 5000);
-    });
-    connect(m_plannerController, &devhub::presentation::overview::planner::PlannerController::cancelLinkedServiceStartRequested,
-            this, [this](const QString& workspaceId, const QString& taskId, const QString& serviceId) {
-        const auto it = m_pendingPlannerServiceStarts.find(serviceId);
-        if (it == m_pendingPlannerServiceStarts.end() || it->workspaceId != workspaceId || it->taskId != taskId) return;
-        const PendingPlannerServiceStart pending = it.value();
-        m_pendingPlannerServiceStarts.erase(it);
-        m_serviceCoordinator.cancelPendingRestart(serviceId, pending.actionIdentity);
-        (void)m_serviceCoordinator.stop(serviceId);
-        domain::planner::PlannerActionRun run; run.id = pending.runId; run.workspaceId = workspaceId; run.taskId = taskId;
-        (void)m_plannerController->finishActionRun(run, false, tr("Service start was cancelled."));
-        statusBar()->showMessage(tr("The linked service start was cancelled."), 4000);
-    });
+    connectPlannerWorkspaceActions(servicePage, logsPage);
     auto* databasePage = new devhub::presentation::databases::DatabasePage(databaseReferences, databaseFactory, m_pageHost,
         m_settingsService.value(QStringLiteral("database/pageSize")).toInt(),
         m_settingsService.value(QStringLiteral("database/queryHistoryEnabled")).toBool(),
@@ -746,39 +619,7 @@ MainWindow::MainWindow(application::authentication::SessionController& session,
     m_pageHost->addWidget(databasePage);
     m_notesPage = new devhub::presentation::notes::NotesPage(notesRepository, accountId, notesStorageRoot, m_pageHost);
     m_notesPage->setTaskNoteLinkService(&taskNoteLinks);
-    connect(m_notesPage, &devhub::presentation::notes::NotesPage::noteCreatedForPlannerTask,
-            this, [this](const QString& workspaceId, const QString& taskId, const QString& noteId) {
-        if (!plannerWorkspaceAuthorized(workspaceId)) {
-            statusBar()->showMessage(tr("The note was created, but the task's workspace is no longer available to link it."), 6000);
-            return;
-        }
-        if (!m_plannerController->linkNoteToTask(taskId, noteId))
-            statusBar()->showMessage(m_plannerController->error(), 6000);
-        else
-            statusBar()->showMessage(tr("Note created and linked to the Planner task."), 4000);
-    });
-    connect(m_notesPage, &devhub::presentation::notes::NotesPage::openPlannerTaskRequested,
-            this, [this](const QString& workspaceId, const QString& taskId) {
-        if (!plannerWorkspaceAuthorized(workspaceId)) {
-            statusBar()->showMessage(tr("Sign in and select the task's workspace before opening it."), 5000);
-            return;
-        }
-        selectQuickModule(0);
-        m_plannerController->setCollapsed(false);
-        m_plannerController->requestOpenTask(taskId);
-    });
-    connect(m_notesPage, &devhub::presentation::notes::NotesPage::taskNoteLinkChanged,
-            this, [this](const QString& workspaceId, const QString& taskId, const QString& noteId) {
-        m_plannerController->notifyTaskNoteLinkChanged(workspaceId, taskId, noteId);
-        if (plannerWorkspaceAuthorized(workspaceId)) m_plannerController->refresh();
-    });
-    connect(m_plannerController, &devhub::presentation::overview::planner::PlannerController::taskNoteLinksChanged,
-            m_notesPage, [this](const QString& workspaceId, const QString&, const QString& noteId) {
-        if (m_notesPage && workspaceId == m_notesPage->workspaceId())
-            m_notesPage->refreshLinkedTaskLinks(noteId);
-    });
-    connect(m_notesPage, &devhub::presentation::notes::NotesPage::workspaceNotesChanged,
-            m_plannerController, &devhub::presentation::overview::planner::PlannerController::notifyWorkspaceNotesChanged);
+    connectPlannerNoteActions();
     m_pageHost->addWidget(m_notesPage);
     auto* filesPage = new devhub::presentation::files::FileBrowserPage(trashService, editorLauncher, m_pageHost);
     m_pageHost->addWidget(filesPage);
@@ -933,7 +774,10 @@ MainWindow::MainWindow(application::authentication::SessionController& session,
     m_lockPage = lockBackground;
     m_rootPages->addWidget(m_lockPage);
 
-    connect(moduleList, &QListWidget::currentRowChanged, this, &MainWindow::selectPage);
+    connect(moduleList, &QListWidget::currentItemChanged, this,
+        [this](QListWidgetItem* current, QListWidgetItem*) {
+            if (current) selectPage(current->data(Qt::UserRole).toInt());
+        });
     connect(addWorkspaceButton, &QPushButton::clicked, this, [this] { addWorkspace(); });
     connect(m_workspaceSearch, &QLineEdit::textChanged, this, [this](const QString& text) {
         QString selectedId = m_workspaceList->currentIndex().data(
@@ -1289,11 +1133,25 @@ MainWindow::MainWindow(application::authentication::SessionController& session,
     moduleLayout->addWidget(m_pageHost);
     connect(m_moduleWindow, &QDialog::finished, this, [this] {
         if (m_quickModule == 0) return;
-        m_quickModule = 0;
+        m_quickModule = moduleRouteId(ModuleRoute::Overview);
         emit shellChanged();
     });
-    m_modulePages = {m_overviewPage, gitPage, servicePage, portPage, logsPage,
-                     databasePage, m_notesPage, filesPage, settingsPage, m_assistantPage, m_buildTestPage, githubPage};
+    // This map follows logical route IDs. CurrentPageStack keeps its own insertion order;
+    // window/lastPage continues to store that stack position during shutdown.
+    m_modulePagesByRouteId = {
+        {moduleRouteId(ModuleRoute::Overview), m_overviewPage},
+        {moduleRouteId(ModuleRoute::Git), gitPage},
+        {moduleRouteId(ModuleRoute::Services), servicePage},
+        {moduleRouteId(ModuleRoute::Ports), portPage},
+        {moduleRouteId(ModuleRoute::Logs), logsPage},
+        {moduleRouteId(ModuleRoute::Database), databasePage},
+        {moduleRouteId(ModuleRoute::Notes), m_notesPage},
+        {moduleRouteId(ModuleRoute::Files), filesPage},
+        {moduleRouteId(ModuleRoute::Settings), settingsPage},
+        {moduleRouteId(ModuleRoute::Assistant), m_assistantPage},
+        {moduleRouteId(ModuleRoute::BuildTest), m_buildTestPage},
+        {moduleRouteId(ModuleRoute::GitHub), githubPage}
+    };
 
     auto* quickView = new QQuickView;
     quickView->setResizeMode(QQuickView::SizeRootObjectToView);
@@ -1320,7 +1178,7 @@ MainWindow::MainWindow(application::authentication::SessionController& session,
     reloadWorkspaces();
     const int restoredPage = m_settingsService.value(QStringLiteral("general/restoreLastPage")).toBool()
         ? QSettings().value(QStringLiteral("window/lastPage"), 0).toInt() : 0;
-    if ((restoredPage > 0 && restoredPage < 8) || restoredPage == 9 || restoredPage == 10 || restoredPage == 11)
+    if (isRestorableModuleRoute(restoredPage))
         selectQuickModule(restoredPage);
 }
 
@@ -1359,7 +1217,10 @@ QVariantList MainWindow::overviewSections() const
                              tr("Recent Logs"), tr("Database (SQLite)"), tr("Notes"), tr("Build & Test")};
     const QStringList actions{tr("Open Git"), tr("Manage Services"), tr("View Ports"),
                               tr("Open Logs"), tr("Browse Database"), tr("Open Notes"), tr("Open Build & Test")};
-    const QList<int> modules{1, 2, 3, 4, 5, 6, 10};
+    const QList<int> modules{moduleRouteId(ModuleRoute::Git), moduleRouteId(ModuleRoute::Services),
+        moduleRouteId(ModuleRoute::Ports), moduleRouteId(ModuleRoute::Logs),
+        moduleRouteId(ModuleRoute::Database), moduleRouteId(ModuleRoute::Notes),
+        moduleRouteId(ModuleRoute::BuildTest)};
     QVariantList result;
     for (qsizetype i = 0; i < order.size(); ++i) {
         QVariantMap item;
@@ -1394,28 +1255,39 @@ QVariantList MainWindow::overviewSections() const
     return result;
 }
 
-void MainWindow::selectQuickModule(int index)
+QVariantList MainWindow::moduleNavigationItems() const
 {
-    if (index < 0 || index >= m_modulePages.size()) return;
-    QSettings().setValue(QStringLiteral("window/lastPage"), index);
-    if (index == 8) {
+    return sidebarNavigationItems();
+}
+
+int MainWindow::assistantNavigationRoute() const noexcept
+{
+    return moduleRouteId(ModuleRoute::Assistant);
+}
+
+void MainWindow::selectQuickModule(int routeId)
+{
+    if (!m_modulePagesByRouteId.contains(routeId)) return;
+    const auto route = static_cast<ModuleRoute>(routeId);
+    const ModuleRoute overviewRoute = ModuleRoute::Overview;
+    // Selection writes a route ID. Shutdown still persists CurrentPageStack's
+    // insertion index below; retain this existing restoration contract.
+    QSettings().setValue(QStringLiteral("window/lastPage"), routeId);
+    if (route == ModuleRoute::Settings) {
         openQuickSettings();
         return;
     }
-    m_quickModule = index;
-    if (index == 6 && m_notesPage)
+    m_quickModule = routeId;
+    if (route == ModuleRoute::Notes && m_notesPage)
         m_notesPage->refreshLinkedTaskLinks(m_notesPage->currentNoteId());
     emit shellChanged();
-    if (index == 0) {
+    if (route == overviewRoute) {
         m_moduleWindow->hide();
         return;
     }
-    m_pageHost->setCurrentWidget(m_modulePages.at(index));
-    if (index == 9) m_assistantPage->activate();
-    m_moduleWindow->setWindowTitle(tr("DevHub — %1").arg(QStringList{
-        tr("Overview"), tr("Git"), tr("Services"), tr("Ports"), tr("Logs"),
-        tr("Database"), tr("Notes"), tr("Files"), tr("Settings"), tr("Assistant"), tr("Build & Test"),
-        tr("GitHub")}.at(index)));
+    m_pageHost->setCurrentWidget(m_modulePagesByRouteId.value(routeId));
+    if (route == ModuleRoute::Assistant) m_assistantPage->activate();
+    m_moduleWindow->setWindowTitle(tr("DevHub — %1").arg(moduleTitle(route)));
     m_moduleWindow->show();
     // Clamp the complete decorated window to the current monitor's work area.
     if (auto* targetScreen = screen()) {
@@ -1473,13 +1345,13 @@ void MainWindow::restartQuickServices()
 
 void MainWindow::runQuickBuild()
 {
-    selectQuickModule(10);
+    selectQuickModule(moduleRouteId(ModuleRoute::BuildTest));
     if (m_buildTestPage) m_buildTestPage->runCurrentBuild();
 }
 
 void MainWindow::runQuickTests()
 {
-    selectQuickModule(10);
+    selectQuickModule(moduleRouteId(ModuleRoute::BuildTest));
     if (m_buildTestPage) m_buildTestPage->runCurrentTests();
 }
 
@@ -1495,7 +1367,7 @@ void MainWindow::cancelQuickBuild()
 
 void MainWindow::showFailedTests()
 {
-    selectQuickModule(10);
+    selectQuickModule(moduleRouteId(ModuleRoute::BuildTest));
     if (m_buildTestPage) m_buildTestPage->openFailedTests();
 }
 
@@ -1679,273 +1551,12 @@ bool MainWindow::activateWorkspace(const QString& id, std::function<bool()> reva
     return true;
 }
 
-void MainWindow::showWorkspaceMenu(const QPoint& position)
-{
-    const QModelIndex index = m_workspaceList->indexAt(position);
-    if (!index.isValid()) return;
-    showWorkspaceMenuForId(index.data(devhub::presentation::workspaces::WorkspaceListModel::WorkspaceIdRole).toString(),
-        m_workspaceList->viewport()->mapToGlobal(position));
-}
-
-void MainWindow::showQuickWorkspaceMenu(const QString& id)
-{
-    showWorkspaceMenuForId(id, QCursor::pos());
-}
-
-void MainWindow::showWorkspaceMenuForId(const QString& workspaceIdText, const QPoint& globalPosition)
-{
-    const int row = m_workspaceModel->rowForId(workspaceIdText);
-    if (row < 0) return;
-    const auto* workspaceRow = m_workspaceModel->workspaceAt(row);
-    if (!workspaceRow) return;
-    const auto workspace = *workspaceRow;
-    const auto id = workspace.id();
-    const QString name = workspace.displayName();
-    const QString path = workspace.path().enteredPath();
-    QMenu menu(this);
-    QAction* openAction = menu.addAction(tr("Open"));
-    QAction* pinAction = menu.addAction(workspace.isFavorite() ? tr("Unpin") : tr("Pin"));
-    QAction* renameAction = menu.addAction(tr("Rename"));
-    QAction* locateAction = menu.addAction(tr("Locate Moved Workspace…"));
-    QAction* explorerAction = menu.addAction(tr("Open in Explorer"));
-    QAction* copyPathAction = menu.addAction(tr("Copy Absolute Path"));
-    QAction* copyRelativeAction = menu.addAction(tr("Copy Relative Path"));
-    menu.addSeparator();
-    QAction* removeAction = menu.addAction(tr("Remove from DevHub"));
-    locateAction->setEnabled(workspace.status() != domain::workspace::WorkspaceStatus::Ready);
-    QAction* selected = menu.exec(globalPosition);
-    if (selected == openAction) activateWorkspace(id.toString());
-    else if (selected == pinAction) { auto r = m_workspaceManager.setFavorite(id, !workspace.isFavorite()); if (!r) statusBar()->showMessage(r.error().userMessage); reloadWorkspaces(id.toString()); }
-    else if (selected == renameAction) {
-        bool accepted = false; const QString value = QInputDialog::getText(this, tr("Rename Workspace"), tr("Name"), QLineEdit::Normal, name, &accepted);
-        if (accepted) { auto r = m_workspaceManager.rename(id, value); if (!r) QMessageBox::warning(this, tr("Rename failed"), r.error().userMessage); reloadWorkspaces(id.toString()); }
-    } else if (selected == locateAction) {
-        const QString target = QFileDialog::getExistingDirectory(this, tr("Locate Workspace"));
-        if (!target.isEmpty()) { auto r = m_relocation.locate(id, target); if (!r) QMessageBox::warning(this, tr("Could not locate workspace"), r.error().userMessage); reloadWorkspaces(id.toString()); }
-    } else if (selected == explorerAction) {
-        if (!QDesktopServices::openUrl(QUrl::fromLocalFile(path))) statusBar()->showMessage(tr("The folder could not be opened."));
-    } else if (selected == copyPathAction) QApplication::clipboard()->setText(path);
-    else if (selected == copyRelativeAction) QApplication::clipboard()->setText(QStringLiteral("."));
-    else if (selected == removeAction) archiveWorkspace(id.toString());
-}
-
-void MainWindow::archiveWorkspace(const QString& id)
-{
-    if (id.isEmpty() || !m_archivingWorkspaceIds.isEmpty()) return;
-    auto workspaceId = domain::workspace::WorkspaceId::fromString(id);
-    if (!workspaceId) return;
-    const auto rows = m_workspaceManager.list();
-    if (!rows) { m_workspaceActionMessage = rows.error().userMessage; m_workspaceActionTone = QStringLiteral("error"); emit shellChanged(); return; }
-    const auto target = std::find_if(rows.value().cbegin(), rows.value().cend(), [&workspaceId](const auto& row) {
-        return row.id() == workspaceId.value();
-    });
-    if (target == rows.value().cend()) { m_workspaceActionMessage = tr("That workspace is no longer available."); m_workspaceActionTone = QStringLiteral("error"); emit shellChanged(); return; }
-    const QString name = target->displayName();
-
-    QMessageBox confirmation(this);
-    confirmation.setWindowTitle(tr("Remove Workspace"));
-    confirmation.setIcon(QMessageBox::Question);
-    confirmation.setText(tr("Remove “%1” from DevHub?").arg(name));
-    confirmation.setInformativeText(tr("Project files remain untouched. The workspace registration and its DevHub data can be restored later."));
-    confirmation.setStandardButtons(QMessageBox::Ok | QMessageBox::Cancel);
-    confirmation.setDefaultButton(QMessageBox::Cancel);
-    if (auto* label = confirmation.findChild<QLabel*>(QStringLiteral("qt_msgbox_label")))
-        label->setAlignment(Qt::AlignHCenter | Qt::AlignVCenter);
-    if (auto* info = confirmation.findChild<QLabel*>(QStringLiteral("qt_msgbox_informativelabel")))
-        info->setAlignment(Qt::AlignHCenter | Qt::AlignVCenter);
-    if (confirmation.exec() != QMessageBox::Ok) return;
-
-    if (!m_archivingWorkspaceIds.isEmpty()) return;
-    const auto currentRows = m_workspaceManager.list();
-    if (!currentRows || std::none_of(currentRows.value().cbegin(), currentRows.value().cend(), [&workspaceId](const auto& row) {
-            return row.id() == workspaceId.value();
-        })) {
-        m_workspaceActionMessage = currentRows ? tr("That workspace is no longer available.") : currentRows.error().userMessage;
-        m_workspaceActionTone = QStringLiteral("error");
-        emit shellChanged();
-        return;
-    }
-
-    auto active = m_workspaceContext.activeWorkspace();
-    bool removingActive = active && active->id() == workspaceId.value();
-    if (removingActive && !confirmDatabaseTransition()) return;
-    active = m_workspaceContext.activeWorkspace();
-    const bool targetIsNowActive = active && active->id() == workspaceId.value();
-    if (targetIsNowActive && !removingActive && !confirmDatabaseTransition()) return;
-    active = m_workspaceContext.activeWorkspace();
-    removingActive = active && active->id() == workspaceId.value();
-    const auto finalRows = m_workspaceManager.list();
-    if (!finalRows || std::none_of(finalRows.value().cbegin(), finalRows.value().cend(), [&workspaceId](const auto& row) {
-            return row.id() == workspaceId.value();
-        })) {
-        m_workspaceActionMessage = finalRows ? tr("That workspace is no longer available.") : finalRows.error().userMessage;
-        m_workspaceActionTone = QStringLiteral("error");
-        emit shellChanged();
-        return;
-    }
-
-    m_archivingWorkspaceIds.insert(id);
-    cancelPendingPlannerServiceStarts(id);
-    m_removalWorkspaceId = id;
-    m_workspaceActionMessage = tr("Preparing to remove %1…").arg(name);
-    m_workspaceActionTone = QStringLiteral("info");
-    emit shellChanged();
-    const QUuid workspaceUuid(id);
-    m_scheduler.cancelWorkspace(workspaceUuid);
-    if (m_assistantController.approvals()) m_assistantController.approvals()->revokeWorkspace(id);
-    if (removingActive) {
-        m_workspaceBeingArchivedActive = *active;
-        m_workspaceContext.clear();
-    }
-
-    for (const auto& state : m_serviceCoordinator.states()) {
-        if (state.definition.workspaceId != id) continue;
-        m_serviceCoordinator.cancelPendingRestart(state.definition.id);
-        const auto stopped = m_serviceCoordinator.stop(state.definition.id);
-        if (!stopped) {
-            m_scheduler.setWorkspaceBlocked(workspaceUuid, false);
-            m_archivingWorkspaceIds.remove(id);
-            m_removalWorkspaceId.clear();
-            m_workspaceActionMessage = tr("Workspace is still registered. A managed service could not be stopped: %1").arg(stopped.error().userMessage);
-            m_workspaceActionTone = QStringLiteral("error");
-            restoreWorkspaceAfterArchiveFailure(id);
-            emit shellChanged();
-            return;
-        }
-    }
-
-    auto elapsed = std::make_shared<QElapsedTimer>();
-    elapsed->start();
-    auto poll = std::make_shared<std::function<void()>>();
-    std::weak_ptr<std::function<void()>> weakPoll = poll;
-    *poll = [this, id, name, elapsed, weakPoll] {
-        if (!m_archivingWorkspaceIds.contains(id)) return;
-        bool stillStopping = false;
-        for (const auto& state : m_serviceCoordinator.states()) {
-            if (state.definition.workspaceId != id) continue;
-            if (state.processId != 0 || state.lifecycle == application::services::ServiceLifecycleState::Starting
-                || state.lifecycle == application::services::ServiceLifecycleState::Running
-                || state.lifecycle == application::services::ServiceLifecycleState::Stopping) {
-                stillStopping = true; break;
-            }
-        }
-        if (!stillStopping) { finishWorkspaceArchive(id, name); return; }
-        if (elapsed->elapsed() >= 10000) { finishWorkspaceArchive(id, name, true); return; }
-        if (auto again = weakPoll.lock()) QTimer::singleShot(50, this, [again] { (*again)(); });
-    };
-    (*poll)();
-}
-
-void MainWindow::finishWorkspaceArchive(const QString& id, const QString& name, bool serviceStopTimedOut)
-{
-    if (!m_archivingWorkspaceIds.contains(id)) return;
-    const QUuid workspaceUuid(id);
-    if (serviceStopTimedOut) {
-        m_scheduler.setWorkspaceBlocked(workspaceUuid, false);
-        m_archivingWorkspaceIds.remove(id);
-        m_removalWorkspaceId.clear();
-        m_workspaceActionMessage = tr("Workspace is still registered because a managed service did not stop. Stop it and try again.");
-        m_workspaceActionTone = QStringLiteral("error");
-        restoreWorkspaceAfterArchiveFailure(id);
-        emit shellChanged();
-        return;
-    }
-    auto workspaceId = domain::workspace::WorkspaceId::fromString(id);
-    if (!workspaceId) {
-        m_scheduler.setWorkspaceBlocked(workspaceUuid, false);
-        m_archivingWorkspaceIds.remove(id);
-        m_removalWorkspaceId.clear();
-        m_workspaceActionMessage = tr("The workspace could not be removed because its identifier is invalid.");
-        m_workspaceActionTone = QStringLiteral("error");
-        restoreWorkspaceAfterArchiveFailure(id);
-        emit shellChanged();
-        return;
-    }
-    auto result = m_workspaceManager.archive(workspaceId.value());
-    m_archivingWorkspaceIds.remove(id);
-    m_removalWorkspaceId.clear();
-    if (!result) {
-        m_scheduler.setWorkspaceBlocked(workspaceUuid, false);
-        m_workspaceActionMessage = tr("Services stopped, but the workspace remains registered because DevHub could not save the removal: %1").arg(result.error().userMessage);
-        m_workspaceActionTone = QStringLiteral("error");
-        restoreWorkspaceAfterArchiveFailure(id);
-        emit shellChanged();
-        return;
-    }
-    const bool removingActive = m_workspaceBeingArchivedActive
-        && m_workspaceBeingArchivedActive->id() == workspaceId.value();
-    const QString preserveId = removingActive ? QString{} : (m_workspaceContext.activeWorkspace()
-        ? m_workspaceContext.activeWorkspace()->id().toString() : QString{});
-    if (removingActive) {
-        m_workspaceState.clearSelected(m_workspaceManager.accountId());
-    }
-    m_workspaceBeingArchivedActive.reset();
-    m_workspaceActionMessage = tr("Removed %1 from DevHub. Its registration data is available in Archived Workspaces.").arg(name);
-    m_workspaceActionTone = QStringLiteral("success");
-    reloadWorkspaces(preserveId);
-    emit shellChanged();
-}
-
-void MainWindow::cancelQuickWorkspaceRemoval(const QString& id)
-{
-    if (!m_archivingWorkspaceIds.remove(id)) return;
-    m_removalWorkspaceId.clear();
-    m_scheduler.setWorkspaceBlocked(QUuid(id), false);
-    m_workspaceActionMessage = tr("Removal cancelled. The workspace remains registered; any services already stopped remain stopped.");
-    m_workspaceActionTone = QStringLiteral("info");
-    restoreWorkspaceAfterArchiveFailure(id);
-    emit shellChanged();
-}
-
-void MainWindow::restoreWorkspaceAfterArchiveFailure(const QString& id)
-{
-    if (!m_workspaceBeingArchivedActive || m_workspaceBeingArchivedActive->id().toString() != id) return;
-    const auto workspace = *m_workspaceBeingArchivedActive;
-    m_workspaceBeingArchivedActive.reset();
-    m_workspaceContext.activate(workspace);
-}
-
-void MainWindow::manageArchivedWorkspaces()
-{
-    if (!m_archivingWorkspaceIds.isEmpty()) return;
-    const auto result = m_workspaceManager.listArchived();
-    if (!result) { m_workspaceActionMessage = result.error().userMessage; m_workspaceActionTone = QStringLiteral("error"); emit shellChanged(); return; }
-    if (result.value().isEmpty()) {
-        QMessageBox::information(this, tr("Archived Workspaces"), tr("There are no archived workspaces."));
-        return;
-    }
-    QStringList labels;
-    for (const auto& workspace : result.value())
-        labels.append(QStringLiteral("%1 — %2 (%3)").arg(workspace.displayName(),
-            workspace.path().enteredPath(), workspace.id().toString().left(8)));
-    bool accepted = false;
-    const QString choice = QInputDialog::getItem(this, tr("Archived Workspaces"),
-        tr("Choose a workspace to restore:"), labels, 0, false, &accepted);
-    if (!accepted) return;
-    const qsizetype index = labels.indexOf(choice);
-    if (index < 0 || index >= result.value().size()) return;
-    const auto& workspace = result.value().at(index);
-    const QString activeId = m_workspaceContext.activeWorkspace()
-        ? m_workspaceContext.activeWorkspace()->id().toString() : QString{};
-    auto restored = m_workspaceManager.restore(workspace.id());
-    if (!restored) {
-        QMessageBox::warning(this, tr("Could not restore workspace"),
-            tr("The workspace remains archived. %1").arg(restored.error().userMessage));
-        return;
-    }
-    m_scheduler.setWorkspaceBlocked(QUuid(workspace.id().toString()), false);
-    m_workspaceActionMessage = tr("Restored %1 with its previous DevHub data.").arg(workspace.displayName());
-    m_workspaceActionTone = QStringLiteral("success");
-    reloadWorkspaces(activeId, false);
-    emit shellChanged();
-}
-
 void MainWindow::updateSessionPage(application::authentication::SessionState state)
 {
     if (state == application::authentication::SessionState::Locked) {
         if (m_moduleWindow) m_moduleWindow->hide();
         if (m_quickModule != 0) {
-            m_quickModule = 0;
+            m_quickModule = moduleRouteId(ModuleRoute::Overview);
             emit shellChanged();
         }
         if (QWidget* focused = QApplication::focusWidget(); focused != nullptr && focused != m_unlockWidget) {
@@ -1999,9 +1610,9 @@ void MainWindow::submitUnlock()
         });
 }
 
-void MainWindow::selectPage(int index)
+void MainWindow::selectPage(int routeId)
 {
-    selectQuickModule(index);
+    selectQuickModule(routeId);
 }
 
 bool MainWindow::plannerWorkspaceAuthorized(const QString& workspaceId) const
@@ -2049,61 +1660,6 @@ void MainWindow::refreshPlannerBuildOptions(const QString& workspaceId)
     if (m_plannerController) m_plannerController->setBuildProfileOptions(std::move(options));
 }
 
-void MainWindow::cancelPendingPlannerServiceStarts(const QString& workspaceId)
-{
-    const QStringList serviceIds = m_pendingPlannerServiceStarts.keys();
-    for (const QString& serviceId : serviceIds) {
-        const auto it = m_pendingPlannerServiceStarts.constFind(serviceId);
-        if (it == m_pendingPlannerServiceStarts.cend()
-            || (!workspaceId.isEmpty() && it->workspaceId != workspaceId)) continue;
-        const PendingPlannerServiceStart pending = it.value();
-        m_pendingPlannerServiceStarts.remove(serviceId);
-        m_serviceCoordinator.cancelPendingRestart(serviceId, pending.actionIdentity);
-        for (const auto& state : m_serviceCoordinator.states()) {
-            if (state.definition.id == serviceId && state.actionIdentity == pending.actionIdentity
-                && state.lifecycle == application::services::ServiceLifecycleState::Starting) {
-                (void)m_serviceCoordinator.stop(serviceId);
-                break;
-            }
-        }
-        domain::planner::PlannerActionRun run;
-        run.id = pending.runId; run.workspaceId = pending.workspaceId; run.taskId = pending.taskId;
-        if (m_plannerController)
-            (void)m_plannerController->finishActionRun(run, false,
-                tr("Service start was cancelled because the workspace or account scope changed."));
-    }
-}
-
-void MainWindow::handlePlannerServiceState(const QString& serviceId,
-    const application::services::ServiceRuntimeState& state)
-{
-    auto it = m_pendingPlannerServiceStarts.find(serviceId);
-    if (it == m_pendingPlannerServiceStarts.end() || it->actionIdentity != state.actionIdentity) return;
-    if (state.lifecycle == application::services::ServiceLifecycleState::Starting
-        || state.lifecycle == application::services::ServiceLifecycleState::Stopping) return;
-    const PendingPlannerServiceStart pending = it.value();
-    m_pendingPlannerServiceStarts.erase(it);
-    domain::planner::PlannerActionRun run;
-    run.id = pending.runId; run.workspaceId = pending.workspaceId; run.taskId = pending.taskId;
-    if (state.lifecycle == application::services::ServiceLifecycleState::Running) {
-        (void)m_plannerController->finishActionRun(run, true);
-        statusBar()->showMessage(tr("%1 is running. Its bounded output is available in Logs.").arg(pending.serviceName), 6000);
-        return;
-    }
-    const QString summary = m_redactor.redact(state.error.isEmpty()
-        ? tr("The linked service stopped before it reported ready.") : state.error).left(512);
-    (void)m_plannerController->finishActionRun(run, false, summary);
-    application::notifications::NotificationDraft draft;
-    draft.severity = application::notifications::NotificationSeverity::Error;
-    draft.category = application::notifications::NotificationCategory::Service;
-    draft.title = tr("Planner service action failed");
-    draft.message = tr("%1 could not start for the selected task: %2").arg(pending.serviceName, summary);
-    draft.deduplicationKey = QStringLiteral("planner-service-action-failed:%1").arg(serviceId);
-    draft.workspaceId = QUuid::fromString(pending.workspaceId);
-    (void)m_notificationService.post(std::move(draft));
-    statusBar()->showMessage(tr("Could not start %1: %2").arg(pending.serviceName, summary), 8000);
-}
-
 void MainWindow::resizeEvent(QResizeEvent* event)
 {
     QMainWindow::resizeEvent(event);
@@ -2137,6 +1693,7 @@ void MainWindow::closeEvent(QCloseEvent* event)
     if (!isMaximized() && !isMinimized()) {
         QSettings().setValue(QStringLiteral("window/normalGeometry"), normalGeometry());
     }
+    // Persist the widget stack position here; selectQuickModule writes a route ID.
     QSettings().setValue(QStringLiteral("window/lastPage"), m_pageHost->currentIndex());
     // All feature transition guards accepted the close. Keep owners alive while
     // the asynchronous Assistant participant drains its child process.

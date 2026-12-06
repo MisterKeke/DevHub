@@ -12,6 +12,7 @@
 #include <QTimer>
 
 #include <functional>
+#include <memory>
 
 namespace devhub::application::authentication {
 
@@ -52,6 +53,9 @@ private:
                 QString password,
                 bool updateLastLogin,
                 Completion completion);
+    void hashNewPassword(std::shared_ptr<accounts::AccountCredentials> credentials,
+                         std::shared_ptr<QString> newPassword,
+                         VoidCompletion completion);
     void setBusy(bool busy);
     void recordFailedAttempt();
     [[nodiscard]] static domain::errors::AppError invalidCredentialsError();

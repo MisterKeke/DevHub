@@ -255,45 +255,8 @@ SettingsWindow::SettingsWindow(application::settings::SettingsService& settings,
             if (descriptor.id == QStringLiteral("github/remote")
                 || descriptor.id == QStringLiteral("github/monitorSnapshot")) continue;
             if (descriptor.scope == application::settings::SettingScope::Workspace && m_workspaceId.isEmpty()) continue;
-            QWidget* control = nullptr;
             const QVariant value = values.value(descriptor.id, descriptor.defaultValue);
-            if (descriptor.id == QStringLiteral("appearance/theme")) {
-                auto* choice = new QComboBox(page);
-                choice->addItem(tr("Dark rose"), QStringLiteral("dark-rose"));
-                choice->addItem(tr("Dark blue"), QStringLiteral("dark-blue"));
-                choice->setCurrentIndex(qMax(0, choice->findData(value.toString())));
-                control = choice;
-            } else if (descriptor.id == QStringLiteral("terminal/profile")) {
-                auto* choice = new QComboBox(page);
-                choice->addItem(tr("Windows Terminal"), QStringLiteral("windows-terminal"));
-                choice->addItem(tr("PowerShell"), QStringLiteral("powershell"));
-                choice->addItem(tr("Command Prompt"), QStringLiteral("cmd"));
-                choice->addItem(tr("WSL (optional)"), QStringLiteral("wsl"));
-                choice->addItem(tr("Custom executable"), QStringLiteral("custom"));
-                choice->setCurrentIndex(qMax(0, choice->findData(value.toString())));
-                control = choice;
-            } else if (value.metaType().id() == QMetaType::Bool) {
-                auto* check = new QCheckBox(page);
-                check->setChecked(value.toBool());
-                control = check;
-            } else if (value.metaType().id() == QMetaType::Int) {
-                auto* spin = new QSpinBox(page);
-                spin->setRange(0, 67108864);
-                spin->setValue(value.toInt());
-                if (descriptor.id.contains(QStringLiteral("Minutes"))) spin->setSuffix(tr(" min"));
-                else if (descriptor.id.contains(QStringLiteral("Seconds"))) spin->setSuffix(tr(" sec"));
-                else if (descriptor.id == QStringLiteral("workspaces/scanLimitMs")) spin->setSuffix(tr(" ms"));
-                else if (descriptor.id == QStringLiteral("logs/maxBytes")) spin->setSuffix(tr(" bytes"));
-                else if (descriptor.id == QStringLiteral("logs/maxLines")) spin->setSuffix(tr(" lines"));
-                control = spin;
-            } else {
-                auto* edit = new QLineEdit(value.toString(), page);
-                if (descriptor.id == QStringLiteral("terminal/customArguments"))
-                    edit->setPlaceholderText(tr("Example: --directory {workspace}"));
-                if (descriptor.sensitivity == application::settings::SettingSensitivity::Sensitive)
-                    edit->setEchoMode(QLineEdit::Normal);
-                control = edit;
-            }
+            auto* control = createSettingControl(descriptor, value, page);
 
             control->setObjectName(descriptor.id);
             control->setMinimumWidth(qobject_cast<QCheckBox*>(control) ? 0 : 190);
@@ -386,6 +349,50 @@ SettingsWindow::SettingsWindow(application::settings::SettingsService& settings,
             connect(combo, &QComboBox::currentIndexChanged, this, &SettingsWindow::updateChangeState);
     }
     updateChangeState();
+}
+
+QWidget* SettingsWindow::createSettingControl(const application::settings::SettingDescriptor& descriptor,
+                                               const QVariant& value, QWidget* page)
+{
+    QWidget* control = nullptr;
+    if (descriptor.id == QStringLiteral("appearance/theme")) {
+        auto* choice = new QComboBox(page);
+        choice->addItem(tr("Dark rose"), QStringLiteral("dark-rose"));
+        choice->addItem(tr("Dark blue"), QStringLiteral("dark-blue"));
+        choice->setCurrentIndex(qMax(0, choice->findData(value.toString())));
+        control = choice;
+    } else if (descriptor.id == QStringLiteral("terminal/profile")) {
+        auto* choice = new QComboBox(page);
+        choice->addItem(tr("Windows Terminal"), QStringLiteral("windows-terminal"));
+        choice->addItem(tr("PowerShell"), QStringLiteral("powershell"));
+        choice->addItem(tr("Command Prompt"), QStringLiteral("cmd"));
+        choice->addItem(tr("WSL (optional)"), QStringLiteral("wsl"));
+        choice->addItem(tr("Custom executable"), QStringLiteral("custom"));
+        choice->setCurrentIndex(qMax(0, choice->findData(value.toString())));
+        control = choice;
+    } else if (value.metaType().id() == QMetaType::Bool) {
+        auto* check = new QCheckBox(page);
+        check->setChecked(value.toBool());
+        control = check;
+    } else if (value.metaType().id() == QMetaType::Int) {
+        auto* spin = new QSpinBox(page);
+        spin->setRange(0, 67108864);
+        spin->setValue(value.toInt());
+        if (descriptor.id.contains(QStringLiteral("Minutes"))) spin->setSuffix(tr(" min"));
+        else if (descriptor.id.contains(QStringLiteral("Seconds"))) spin->setSuffix(tr(" sec"));
+        else if (descriptor.id == QStringLiteral("workspaces/scanLimitMs")) spin->setSuffix(tr(" ms"));
+        else if (descriptor.id == QStringLiteral("logs/maxBytes")) spin->setSuffix(tr(" bytes"));
+        else if (descriptor.id == QStringLiteral("logs/maxLines")) spin->setSuffix(tr(" lines"));
+        control = spin;
+    } else {
+        auto* edit = new QLineEdit(value.toString(), page);
+        if (descriptor.id == QStringLiteral("terminal/customArguments"))
+            edit->setPlaceholderText(tr("Example: --directory {workspace}"));
+        if (descriptor.sensitivity == application::settings::SettingSensitivity::Sensitive)
+            edit->setEchoMode(QLineEdit::Normal);
+        control = edit;
+    }
+    return control;
 }
 
 QVariant SettingsWindow::valueForControl(QWidget* control) const

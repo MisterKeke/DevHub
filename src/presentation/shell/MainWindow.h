@@ -9,6 +9,8 @@
 #include <QHash>
 #include <optional>
 
+#include "ModuleNavigation.h"
+
 #include "../../application/workspaces/WorkspaceManager.h"
 #include "../../application/workspaces/WorkspaceContext.h"
 #include "../../application/workspaces/WorkspaceStateStore.h"
@@ -48,6 +50,7 @@ class UnlockWidget;
 namespace devhub::presentation::workspaces { class WorkspaceListModel; }
 namespace devhub::presentation::widgets { class CurrentPageStack; }
 namespace devhub::presentation::notes { class NotesPage; }
+namespace devhub::presentation::git { class GitPage; }
 namespace devhub::presentation::assistant { class AssistantPage; }
 namespace devhub::application::assistant { class AssistantController; class AssistantToolRuntime; class ICodexExecutableProbe; }
 namespace devhub::presentation::databases { class DatabasePage; }
@@ -79,6 +82,8 @@ class MainWindow final : public QMainWindow
     Q_PROPERTY(QString shellWorkspacePath READ shellWorkspacePath NOTIFY shellChanged)
     Q_PROPERTY(QString shellWorkspaceId READ shellWorkspaceId NOTIFY shellChanged)
     Q_PROPERTY(QVariantList overviewSections READ overviewSections NOTIFY shellChanged)
+    Q_PROPERTY(QVariantList moduleNavigationItems READ moduleNavigationItems CONSTANT)
+    Q_PROPERTY(int assistantNavigationRoute READ assistantNavigationRoute CONSTANT)
     Q_PROPERTY(int quickModule READ quickModule NOTIFY shellChanged)
     Q_PROPERTY(bool workspaceRemovalInProgress READ workspaceRemovalInProgress NOTIFY shellChanged)
     Q_PROPERTY(QString workspaceActionMessage READ workspaceActionMessage NOTIFY shellChanged)
@@ -131,6 +136,8 @@ public:
     QString shellWorkspacePath() const;
     QString shellWorkspaceId() const;
     QVariantList overviewSections() const;
+    QVariantList moduleNavigationItems() const;
+    int assistantNavigationRoute() const noexcept;
     int quickModule() const noexcept { return m_quickModule; }
     bool workspaceRemovalInProgress() const noexcept { return !m_archivingWorkspaceIds.isEmpty(); }
     QString workspaceActionMessage() const { return m_workspaceActionMessage; }
@@ -138,7 +145,7 @@ public:
     QString workspaceActionTone() const { return m_workspaceActionTone; }
 
 public slots:
-    void selectQuickModule(int index);
+    void selectQuickModule(int routeId);
     void activateQuickWorkspace(const QString& id);
     void addQuickWorkspace();
     void lockQuickSession();
@@ -167,7 +174,7 @@ protected:
 private:
     void restoreSafeGeometry();
     void updateHeaderForWidth();
-    void selectPage(int index);
+    void selectPage(int routeId);
     void updateSessionPage(application::authentication::SessionState state);
     void submitUnlock();
     void reloadWorkspaces(QString preferredId = {}, bool chooseFallback = true);
@@ -185,6 +192,14 @@ private:
     void cancelPendingPlannerServiceStarts(const QString& workspaceId = {});
     void handlePlannerServiceState(const QString& serviceId,
                                    const application::services::ServiceRuntimeState& state);
+    void connectPlannerGitActions(::devhub::presentation::git::GitPage* gitPage);
+    void connectPlannerWorkspaceActions(::devhub::presentation::services::ServicePage* servicePage,
+                                        ::devhub::presentation::logs::LogsPage* logsPage);
+    void connectPlannerNoteActions();
+    void startPlannerLinkedService(const QString& workspaceId, const QString& taskId,
+                                   const QString& serviceId);
+    void cancelPlannerLinkedServiceStart(const QString& workspaceId, const QString& taskId,
+                                         const QString& serviceId);
 
     QLabel* m_workspaceTitle = nullptr;
     QLabel* m_workspacePath = nullptr;
@@ -254,8 +269,8 @@ private:
     QStringList m_recentLogLines;
     QPointer<QWidget> m_focusBeforeLock;
     QDialog* m_moduleWindow = nullptr;
-    QList<QWidget*> m_modulePages;
-    int m_quickModule = 0;
+    QHash<int, QWidget*> m_modulePagesByRouteId;
+    int m_quickModule = moduleRouteId(ModuleRoute::Overview);
     QSet<QString> m_archivingWorkspaceIds;
     QString m_workspaceActionMessage;
     QString m_workspaceActionTone = QStringLiteral("info");

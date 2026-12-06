@@ -1,9 +1,10 @@
 #include "PlannerController.h"
 
-#include "../../../application/settings/SettingsService.h"
-#include "../../../application/workspaces/WorkspaceContext.h"
 #include "../../../application/git/GitExecutableLocator.h"
 #include "../../../application/git/GitService.h"
+#include "../../../application/settings/SettingsService.h"
+#include "../../../application/workspaces/WorkspaceContext.h"
+#include "PlannerGitActivityScanner.h"
 #include "../../../domain/planner/PlannerRules.h"
 
 #include <QDate>
@@ -54,15 +55,6 @@ QStringList stringsFrom(const QVariant& value)
 QString errorText(const auto& result)
 { return result.error().userMessage.isEmpty() ? QObject::tr("The Planner change could not be saved.") : result.error().userMessage; }
 
-struct BranchActivityScan final
-{
-    QVector<application::git::GitCommit> commits;
-    QString comparisonBase;
-    QString branch;
-    QHash<QString, bool> reachability;
-    bool branchMissing = false;
-    bool browsingLocalHistory = false;
-};
 }
 
 PlannerController::PlannerController(application::planner::PlannerService& service,
@@ -535,42 +527,8 @@ void PlannerController::refreshGitActivity(const QString& taskId, bool browseLoc
     const auto known = knownLinks.value();
     m_gitActivityTask = m_scheduler->submit<BranchActivityScan>(request,
         [path, branch, browseLocalCommits, known](const application::tasks::TaskContext& context) {
-            application::git::GitExecutableLocator locator;
-            const auto executable = locator.locate();
-            if (!executable) return shared::common::Result<BranchActivityScan>::failure(executable.error());
-            application::git::GitService git{application::git::GitCommandRunner(executable.value().path)};
-            BranchActivityScan scan; scan.branch = browseLocalCommits ? QString{} : branch;
-            scan.browsingLocalHistory = browseLocalCommits;
-            if (browseLocalCommits || branch.isEmpty()) {
-                auto history = git.history(path, 0, 100, context.cancellationToken);
-                if (!history) return shared::common::Result<BranchActivityScan>::failure(history.error());
-                scan.commits = std::move(history).value();
-            }
-            else {
-                const auto branches = git.branches(path, false, context.cancellationToken);
-                if (!branches) return shared::common::Result<BranchActivityScan>::failure(branches.error());
-                const auto found = std::find_if(branches.value().cbegin(), branches.value().cend(),
-                    [&branch](const auto& item) { return item.name == branch; });
-                if (found == branches.value().cend()) scan.branchMissing = true;
-                else {
-                    scan.comparisonBase = found->upstream;
-                    const auto history = git.branchHistory(path, branch, scan.comparisonBase, 100, context.cancellationToken);
-                    if (!history) return shared::common::Result<BranchActivityScan>::failure(history.error());
-                    scan.commits = std::move(history).value();
-                }
-            }
-            const qsizetype availabilityCheckCount = qMin<qsizetype>(known.size(), 100);
-            for (qsizetype index = 0; index < availabilityCheckCount; ++index) {
-                if (context.cancellationToken.isCancellationRequested())
-                    return shared::common::Result<BranchActivityScan>::failure(domain::errors::AppError::failure(
-                        domain::errors::ErrorCode::OperationCancelled, domain::errors::ErrorCategory::Git,
-                        QObject::tr("Git activity refresh was cancelled."), {}, QStringLiteral("refresh Planner Git activity")));
-                const QString sha = known.at(index).commitSha;
-                const auto reachable = git.commitReachableFromAnyRef(path, sha, context.cancellationToken);
-                if (!reachable) return shared::common::Result<BranchActivityScan>::failure(reachable.error());
-                scan.reachability.insert(sha, reachable.value());
-            }
-            return shared::common::Result<BranchActivityScan>::success(std::move(scan));
+            return PlannerGitActivityScanner::scan(path, branch, browseLocalCommits, known,
+                                                   context.cancellationToken);
         }, [this, generation, workspace, taskId](shared::common::TaskOutcome<BranchActivityScan> outcome) {
             if (generation != m_gitActivityGeneration || workspace != m_workspaceId || taskId != m_gitActivityTaskId) return;
             if (std::holds_alternative<shared::common::OperationCancelled>(outcome)) {

@@ -33,127 +33,7 @@ set_tests_properties(devhub.shutdown PROPERTIES TIMEOUT 30
     ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_PLUGIN_PATH=$<TARGET_FILE_DIR:Qt6::Core>/../plugins"
     ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>")
 
-qt_add_executable(devhub_fake_codex helpers/fake_codex_app_server.cpp)
-target_compile_definitions(devhub_fake_codex PRIVATE DEVHUB_CODEX_FIXTURE_ROOT="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/codex")
-target_link_libraries(devhub_fake_codex PRIVATE Qt6::Core project_options project_warnings)
-qt_add_executable(devhub_assistant_native_probe helpers/assistant_native_probe.cpp)
-target_link_libraries(devhub_assistant_native_probe PRIVATE devhub_assistant project_warnings)
-# Deliberately absent from CTest: opt-in installed-native check, no inference/auth.
-qt_add_executable(devhub_assistant_shutdown_driver helpers/assistant_shutdown_driver.cpp)
-target_link_libraries(devhub_assistant_shutdown_driver PRIVATE devhub_assistant project_warnings)
-target_compile_definitions(devhub_assistant_shutdown_driver PRIVATE
-    DEVHUB_FAKE_CODEX="$<TARGET_FILE:devhub_fake_codex>")
-add_dependencies(devhub_assistant_shutdown_driver devhub_fake_codex)
-
-qt_add_executable(devhub_assistant_protocol_tests assistant_protocol_test.cpp)
-qt_add_executable(devhub_assistant_compatibility_tests assistant_compatibility_test.cpp)
-target_link_libraries(devhub_assistant_compatibility_tests PRIVATE devhub_assistant Qt6::Test project_warnings)
-add_test(NAME devhub.assistant-compatibility COMMAND devhub_assistant_compatibility_tests
-    -o "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/assistant-compatibility-tests.txt,txt"
-    -o "-,txt")
-set_tests_properties(devhub.assistant-compatibility PROPERTIES TIMEOUT 45
-    ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_PLUGIN_PATH=$<TARGET_FILE_DIR:Qt6::Core>/../plugins"
-    ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>")
-target_link_libraries(devhub_assistant_protocol_tests PRIVATE devhub_assistant Qt6::Test project_warnings)
-add_test(NAME devhub.assistant-protocol COMMAND devhub_assistant_protocol_tests
-    -o "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/assistant-protocol-tests.txt,txt")
-qt_add_executable(devhub_assistant_process_tests assistant_process_test.cpp)
-target_link_libraries(devhub_assistant_process_tests PRIVATE devhub_assistant Qt6::Test project_warnings)
-target_compile_definitions(devhub_assistant_process_tests PRIVATE
-    DEVHUB_FAKE_CODEX="$<TARGET_FILE:devhub_fake_codex>"
-    DEVHUB_SHUTDOWN_DRIVER="$<TARGET_FILE:devhub_assistant_shutdown_driver>")
-add_dependencies(devhub_assistant_process_tests devhub_fake_codex devhub_assistant_shutdown_driver)
-add_test(NAME devhub.assistant-process COMMAND devhub_assistant_process_tests
-    -o "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/assistant-process-tests.txt,txt")
-qt_add_executable(devhub_assistant_client_tests assistant_client_test.cpp)
-target_link_libraries(devhub_assistant_client_tests PRIVATE devhub_assistant Qt6::Test project_warnings)
-add_test(NAME devhub.assistant-client COMMAND devhub_assistant_client_tests
-    -o "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/assistant-client-tests.txt,txt")
-set_tests_properties(devhub.assistant-protocol devhub.assistant-process devhub.assistant-client PROPERTIES
-    TIMEOUT 45
-    ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_PLUGIN_PATH=$<TARGET_FILE_DIR:Qt6::Core>/../plugins"
-    ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>"
-)
-qt_add_executable(devhub_assistant_controller_tests assistant_controller_test.cpp)
-target_link_libraries(devhub_assistant_controller_tests PRIVATE devhub_assistant Qt6::Test project_warnings)
-add_test(NAME devhub.assistant-controller COMMAND devhub_assistant_controller_tests
-    -o "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/assistant-controller-tests.txt,txt")
-qt_add_executable(devhub_assistant_ui_tests assistant_ui_test.cpp
-    ../src/application/commands/CommandRegistry.cpp
-    ../src/application/commands/ICommandSearchProvider.cpp
-    ../src/presentation/assistant/AssistantPage.cpp
-    ../src/presentation/widgets/SafeMarkdownBrowser.cpp
-    ../src/presentation/theme/ThemeTokens.cpp
-    ../src/presentation/theme/ThemeManager.cpp
-    ../src/presentation/theme/ThemePalette.cpp
-    ../src/presentation/theme/ThemeProxyStyle.cpp
-)
-target_link_libraries(devhub_assistant_ui_tests PRIVATE devhub_assistant Qt6::Widgets Qt6::Test project_warnings)
-add_test(NAME devhub.assistant-ui COMMAND devhub_assistant_ui_tests
-    -o "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/assistant-ui-tests.txt,txt")
-set_tests_properties(devhub.assistant-controller devhub.assistant-ui PROPERTIES TIMEOUT 45
-    ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_PLUGIN_PATH=$<TARGET_FILE_DIR:Qt6::Core>/../plugins"
-    ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>"
-)
-qt_add_executable(devhub_assistant_conversation_repository_tests
-    assistant_conversation_repository_test.cpp
-    ../src/domain/account/AccountId.cpp
-    ../src/infrastructure/notes/NotesRepository.cpp
-    ../resources/database_migrations.qrc)
-target_link_libraries(devhub_assistant_conversation_repository_tests PRIVATE
-    devhub_assistant devhub_database Qt6::Core Qt6::Sql Qt6::Test project_options project_warnings)
-add_test(NAME devhub.assistant-conversation-repository COMMAND devhub_assistant_conversation_repository_tests
-    -o "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/assistant-conversation-repository-tests.txt,txt"
-    -o "-,txt")
-set_tests_properties(devhub.assistant-conversation-repository PROPERTIES
-    TIMEOUT 45 ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_PLUGIN_PATH=$<TARGET_FILE_DIR:Qt6::Core>/../plugins"
-    ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>")
-
-qt_add_executable(devhub_assistant_settings_tests assistant_settings_test.cpp
-    ../src/presentation/settings/SettingsWindow.cpp
-    ../src/presentation/settings/AssistantSettingsPanel.cpp
-    ../src/presentation/settings/GitHubSettingsPanel.cpp
-    ../src/presentation/settings/GitHubDeviceFlowDialog.cpp
-    ../src/presentation/theme/ThemeTokens.cpp
-    ../src/presentation/theme/ThemeManager.cpp
-    ../src/presentation/theme/ThemePalette.cpp
-    ../src/presentation/theme/ThemeProxyStyle.cpp)
-target_link_libraries(devhub_assistant_settings_tests PRIVATE devhub_assistant devhub_github Qt6::Widgets Qt6::Network Qt6::Test project_warnings)
-add_test(NAME devhub.assistant-settings COMMAND devhub_assistant_settings_tests
-    -o "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/assistant-settings-tests.txt,txt")
-set_tests_properties(devhub.assistant-settings PROPERTIES TIMEOUT 45
-    ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_PLUGIN_PATH=$<TARGET_FILE_DIR:Qt6::Core>/../plugins"
-    ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>")
-
-qt_add_executable(devhub_assistant_tools_tests assistant_tools_test.cpp)
-target_link_libraries(devhub_assistant_tools_tests PRIVATE devhub_assistant Qt6::Test project_warnings)
-add_test(NAME devhub.assistant-tools COMMAND devhub_assistant_tools_tests
-    -o "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/assistant-tools-tests.txt,txt")
-set_tests_properties(devhub.assistant-tools PROPERTIES TIMEOUT 45
-    ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>")
-
-qt_add_executable(devhub_assistant_tool_runtime_tests assistant_tool_runtime_test.cpp)
-target_link_libraries(devhub_assistant_tool_runtime_tests PRIVATE devhub_assistant Qt6::Sql Qt6::Test project_warnings)
-add_test(NAME devhub.assistant-tool-runtime COMMAND devhub_assistant_tool_runtime_tests
-    -o "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/assistant-tool-runtime-tests.txt,txt")
-set_tests_properties(devhub.assistant-tool-runtime PROPERTIES TIMEOUT 180
-    ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_PLUGIN_PATH=$<TARGET_FILE_DIR:Qt6::Core>/../plugins;TMP=${CMAKE_CURRENT_BINARY_DIR};TEMP=${CMAKE_CURRENT_BINARY_DIR}"
-    ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>")
-
-qt_add_executable(devhub_something_tasks_response_tests something_tasks_response_test.cpp)
-target_link_libraries(devhub_something_tasks_response_tests PRIVATE devhub_assistant Qt6::Test project_warnings)
-add_test(NAME devhub.something-tasks-response COMMAND devhub_something_tasks_response_tests)
-set_tests_properties(devhub.something-tasks-response PROPERTIES TIMEOUT 30
-    ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
-    ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>")
-
-qt_add_executable(devhub_something_tasks_reader_tests something_tasks_reader_test.cpp)
-target_link_libraries(devhub_something_tasks_reader_tests PRIVATE devhub_assistant Qt6::Sql Qt6::Test project_warnings)
-add_test(NAME devhub.something-tasks-reader COMMAND devhub_something_tasks_reader_tests
-    -o "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/something-tasks-reader-tests.txt,txt")
-set_tests_properties(devhub.something-tasks-reader PROPERTIES TIMEOUT 45
-    ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_PLUGIN_PATH=$<TARGET_FILE_DIR:Qt6::Core>/../plugins"
-    ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>;TEMP=set:${CMAKE_CURRENT_BINARY_DIR};TMP=set:${CMAKE_CURRENT_BINARY_DIR}")
+include(AssistantTests.cmake)
 
 qt_add_executable(devhub_file_browser_ui_tests
     file_browser_ui_test.cpp
@@ -170,6 +50,7 @@ set_tests_properties(devhub.file-browser-ui PROPERTIES TIMEOUT 30
 add_library(devhub_notes_ui_test_support OBJECT
     ../src/presentation/notes/NotesPage.h
     ../src/presentation/notes/NotesPage.cpp
+    ../src/presentation/notes/NotesPageRecovery.cpp
     ../src/presentation/widgets/SafeMarkdownBrowser.cpp
     ../src/application/notes/NoteFolderExporter.cpp)
 target_link_libraries(devhub_notes_ui_test_support PUBLIC devhub_file_services devhub_planner Qt6::Widgets Qt6::Concurrent)
@@ -228,6 +109,11 @@ set_tests_properties(devhub.build-test-center PROPERTIES TIMEOUT 45
 
 qt_add_executable(devhub_planner_tests
     planner_test.cpp
+    planner_test.h
+    planner_test_activity.cpp
+    planner_test_imports.cpp
+    planner_test_storage.cpp
+
     ../src/presentation/overview/planner/PlannerTaskModel.cpp
     ../resources/database_migrations.qrc
 )
@@ -244,6 +130,7 @@ set_tests_properties(devhub.planner PROPERTIES
 qt_add_executable(devhub_task_note_link_tests
     task_note_link_test.cpp
     ../src/presentation/notes/NotesPage.cpp
+    ../src/presentation/notes/NotesPageRecovery.cpp
     ../src/presentation/widgets/SafeMarkdownBrowser.cpp
     ../src/application/notes/NoteFolderExporter.cpp
     ../src/infrastructure/notes/NotesRepository.cpp
@@ -258,6 +145,11 @@ set_tests_properties(devhub.task-note-links PROPERTIES TIMEOUT 60
 
 qt_add_executable(devhub_planner_ui_tests
     planner_ui_test.cpp
+    planner_ui_test.h
+    planner_ui_test_editor_filters.cpp
+    planner_ui_test_integrations.cpp
+
+    ../src/presentation/overview/planner/PlannerGitActivityScanner.cpp
     ../src/presentation/overview/planner/PlannerController.cpp
     ../src/presentation/overview/planner/PlannerTaskModel.cpp
     ../src/application/git/GitExecutableLocator.cpp
@@ -265,6 +157,7 @@ qt_add_executable(devhub_planner_ui_tests
     ../src/application/git/GitStatusParser.cpp
     ../src/application/git/GitRepositoryLocator.cpp
     ../src/application/git/GitService.cpp
+    ../src/application/git/GitServicePush.cpp
     ../resources/database_migrations.qrc
 )
 
@@ -349,7 +242,14 @@ set_tests_properties(devhub.authentication PROPERTIES
 )
 qt_add_executable(devhub_feature_tests
     feature_regression_test.cpp
+    feature_regression_test.h
+    feature_regression_test_service.cpp
+    feature_regression_test_git.cpp
+    feature_regression_test_database.cpp
+    feature_regression_test_support.cpp
     ../src/presentation/databases/DatabasePage.cpp
+    ../src/presentation/databases/DatabasePageSession.cpp
+    ../src/presentation/databases/DatabasePageSql.cpp
     ../src/presentation/databases/DatabaseTableModel.cpp
     ../src/application/support/SupportBundleBuilder.cpp
 )
@@ -365,7 +265,12 @@ set_tests_properties(devhub.feature-regressions PROPERTIES
 
 qt_add_executable(devhub_github_tests
     github_test.cpp
+    github_test.h
+    github_auth_test_cases.cpp
+    github_dashboard_test_cases.cpp
+    github_monitor_test_cases.cpp
     ../src/presentation/git/GitHubPullRequestsPanel.cpp
+    ../src/presentation/git/GitHubPullRequestsPanelDetails.cpp
     ../src/presentation/icons/IconLoader.cpp
     ../src/presentation/theme/ThemePalette.cpp
     ../src/presentation/theme/ThemeTokens.cpp
@@ -382,6 +287,11 @@ set_tests_properties(devhub.github PROPERTIES TIMEOUT 35
 
 qt_add_executable(devhub_reliability_tests
     reliability_test.cpp
+    reliability_test.h
+    reliability_test_lifecycle_shutdown.cpp
+    reliability_test_logs.cpp
+    reliability_test_notes_profiles.cpp
+
     ../resources/database_migrations.qrc
 )
 target_link_libraries(devhub_reliability_tests PRIVATE devhub_notes_ui_test_support devhub_accounts devhub_logs devhub_ports

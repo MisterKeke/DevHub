@@ -1,4 +1,5 @@
 #include "SomethingQtImportReader.h"
+#include "../database/SqliteTypeAffinity.h"
 
 #include <QCryptographicHash>
 #include <QDir>
@@ -36,18 +37,6 @@ constexpr Table tables[]{{"schema_migrations", ledgerColumns, std::size(ledgerCo
     {"tasks", taskColumns, std::size(taskColumns)}, {"tags", tagColumns, std::size(tagColumns)},
     {"task_tags", taskTagColumns, std::size(taskTagColumns)},
     {"task_subtasks", subtaskColumns, std::size(subtaskColumns)}};
-
-QString affinity(QString type)
-{
-    type = type.toUpper();
-    if (type.contains(QStringLiteral("INT"))) return QStringLiteral("INTEGER");
-    if (type.contains(QStringLiteral("CHAR")) || type.contains(QStringLiteral("CLOB"))
-        || type.contains(QStringLiteral("TEXT"))) return QStringLiteral("TEXT");
-    if (type.contains(QStringLiteral("BLOB")) || type.isEmpty()) return QStringLiteral("BLOB");
-    if (type.contains(QStringLiteral("REAL")) || type.contains(QStringLiteral("FLOA"))
-        || type.contains(QStringLiteral("DOUB"))) return QStringLiteral("REAL");
-    return QStringLiteral("NUMERIC");
-}
 
 QString profileIdentity(const QFileInfo& info)
 {
@@ -157,7 +146,8 @@ bool validateSchema(QSqlDatabase& db, const CancellationToken& token, QString* e
             *error = sqlFailureCode(columns.lastError().text(), QStringLiteral("schema_incompatible")); return false;
         }
         QHash<QString, QString> found;
-        while (columns.next()) found.insert(columns.value(1).toString().toCaseFolded(), affinity(columns.value(2).toString()));
+        while (columns.next()) found.insert(columns.value(1).toString().toCaseFolded(),
+            database::sqliteTypeAffinity(columns.value(2).toString()));
         if (columns.lastError().isValid()) { *error = sqlFailureCode(columns.lastError().text(), QStringLiteral("schema_incompatible")); return false; }
         for (qsizetype i = 0; i < table.count; ++i) {
             const Column& col = table.columns[i];
@@ -225,6 +215,36 @@ QStringList readTags(QSqlDatabase& db, qint64 taskId, QString* error)
     return tags;
 }
 
+struct SourceTaskFields final {
+    qint64 id = 0;
+    QString title;
+    QString description;
+    bool completed = false;
+    QString created;
+    QString updated;
+    QString dueDate;
+    QString priority;
+    QString difficulty;
+    qint64 revision = 0;
+};
+
+SourceTaskFields decodeTaskFields(const QSqlQuery& query, bool hasDescription)
+{
+    const int offset = hasDescription ? 1 : 0;
+    SourceTaskFields fields;
+    fields.id = query.value(0).toLongLong();
+    fields.title = query.value(1).toString();
+    if (hasDescription) fields.description = query.value(2).toString();
+    fields.completed = query.value(2 + offset).toBool();
+    fields.created = query.value(3 + offset).toString();
+    fields.updated = query.value(4 + offset).toString();
+    fields.dueDate = query.value(5 + offset).toString();
+    fields.priority = query.value(6 + offset).toString();
+    fields.difficulty = query.value(7 + offset).toString();
+    fields.revision = query.value(8 + offset).toLongLong();
+    return fields;
+}
+
 bool readTaskById(QSqlDatabase& db, qint64 id, const QString& identity, const CancellationToken& token,
                   Task* task, SomethingQtImportSummary* summary, QString* error)
 {
@@ -234,25 +254,18 @@ bool readTaskById(QSqlDatabase& db, qint64 id, const QString& identity, const Ca
     query.addBindValue(id);
     if (!query.exec()) { *error = sqlFailureCode(query.lastError().text()); return false; }
     if (!query.next()) { *error = QStringLiteral("task_missing"); return false; }
-    const qint64 sourceId = query.value(0).toLongLong();
-    const QString title = query.value(1).toString();
-    const QString description = query.value(2).toString();
-    const bool completed = query.value(3).toBool();
-    const QString created = query.value(4).toString();
-    const QString updated = query.value(5).toString();
-    const QString dueText = query.value(6).toString();
-    const QString priority = query.value(7).toString().toCaseFolded();
-    const QString difficulty = query.value(8).toString().toCaseFolded();
-    const qint64 revision = query.value(9).toLongLong();
-    if (sourceId != id || title.trimmed().isEmpty() || revision < 1
+    const SourceTaskFields fields = decodeTaskFields(query, true);
+    const QString priority = fields.priority.toCaseFolded();
+    const QString difficulty = fields.difficulty.toCaseFolded();
+    if (fields.id != id || fields.title.trimmed().isEmpty() || fields.revision < 1
         || (priority != QStringLiteral("low") && priority != QStringLiteral("medium") && priority != QStringLiteral("high"))
         || (!difficulty.isEmpty() && difficulty != QStringLiteral("easy") && difficulty != QStringLiteral("medium") && difficulty != QStringLiteral("hard"))) {
         *error = QStringLiteral("invalid_source_data"); return false;
     }
     QDate dueDate;
-    if (!dueText.isEmpty()) {
-        dueDate = QDate::fromString(dueText, Qt::ISODate);
-        if (!dueDate.isValid() || dueDate.toString(Qt::ISODate) != dueText) { *error = QStringLiteral("invalid_source_data"); return false; }
+    if (!fields.dueDate.isEmpty()) {
+        dueDate = QDate::fromString(fields.dueDate, Qt::ISODate);
+        if (!dueDate.isValid() || dueDate.toString(Qt::ISODate) != fields.dueDate) { *error = QStringLiteral("invalid_source_data"); return false; }
     }
     QString tagError;
     const QStringList tags = readTags(db, id, &tagError);
@@ -273,30 +286,30 @@ bool readTaskById(QSqlDatabase& db, qint64 id, const QString& identity, const Ca
     if (children.lastError().isValid()) { *error = sqlFailureCode(children.lastError().text()); return false; }
 
     *task = Task{};
-    task->title = title;
-    task->description = description;
-    task->completed = completed;
-    task->status = completed ? domain::planner::PlannerStatus::Done : domain::planner::PlannerStatus::Todo;
+    task->title = fields.title;
+    task->description = fields.description;
+    task->completed = fields.completed;
+    task->status = fields.completed ? domain::planner::PlannerStatus::Done : domain::planner::PlannerStatus::Todo;
     task->dueDate = dueDate;
     task->priority = priority;
     task->difficulty = difficulty;
     task->sourceType = QStringLiteral("somethingqt");
     task->sourceProfileIdentity = identity;
-    task->sourceTaskId = QString::number(sourceId);
-    task->sourceRevision = QString::number(revision);
-    task->sourceCreatedAt = created;
-    task->sourceUpdatedAt = updated;
+    task->sourceTaskId = QString::number(fields.id);
+    task->sourceRevision = QString::number(fields.revision);
+    task->sourceCreatedAt = fields.created;
+    task->sourceUpdatedAt = fields.updated;
     task->tags = tags;
     task->subtasks = std::move(subtasks);
     if (summary) {
         summary->sourceTaskId = task->sourceTaskId;
-        summary->title = title;
-        summary->completed = completed;
+        summary->title = fields.title;
+        summary->completed = fields.completed;
         summary->priority = priority;
         summary->difficulty = difficulty;
-        summary->dueDate = dueText;
-        summary->createdAt = created;
-        summary->updatedAt = updated;
+        summary->dueDate = fields.dueDate;
+        summary->createdAt = fields.created;
+        summary->updatedAt = fields.updated;
         summary->revision = task->sourceRevision;
         summary->tags = tags;
     }
@@ -312,18 +325,17 @@ bool readSummaryById(QSqlDatabase& db, qint64 id, const CancellationToken& token
     query.addBindValue(id);
     if (!query.exec()) { *error = sqlFailureCode(query.lastError().text()); return false; }
     if (!query.next()) { *error = QStringLiteral("task_missing"); return false; }
-    const qint64 taskId = query.value(0).toLongLong();
-    const qint64 revision = query.value(8).toLongLong();
-    if (taskId != id || revision < 1) { *error = QStringLiteral("invalid_source_data"); return false; }
-    summary->sourceTaskId = QString::number(taskId);
-    summary->title = query.value(1).toString();
-    summary->completed = query.value(2).toBool();
-    summary->createdAt = query.value(3).toString();
-    summary->updatedAt = query.value(4).toString();
-    summary->dueDate = query.value(5).toString();
-    summary->priority = query.value(6).toString();
-    summary->difficulty = query.value(7).toString();
-    summary->revision = QString::number(revision);
+    const SourceTaskFields fields = decodeTaskFields(query, false);
+    if (fields.id != id || fields.revision < 1) { *error = QStringLiteral("invalid_source_data"); return false; }
+    summary->sourceTaskId = QString::number(fields.id);
+    summary->title = fields.title;
+    summary->completed = fields.completed;
+    summary->createdAt = fields.created;
+    summary->updatedAt = fields.updated;
+    summary->dueDate = fields.dueDate;
+    summary->priority = fields.priority;
+    summary->difficulty = fields.difficulty;
+    summary->revision = QString::number(fields.revision);
     summary->tags = readTags(db, id, error);
     return error->isEmpty();
 }

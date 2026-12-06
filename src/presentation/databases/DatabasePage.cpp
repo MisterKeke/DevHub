@@ -39,24 +39,7 @@ constexpr int ReferenceIdRole = Qt::UserRole + 1;
 constexpr int ObjectNameRole = Qt::UserRole + 2;
 constexpr int ObjectKindRole = Qt::UserRole + 3;
 
-bool appearsReadOnly(const QString& sql)
-{
-    QString statement = sql.trimmed();
-    while (statement.startsWith(QLatin1Char('-')) || statement.startsWith(QLatin1Char('/'))) {
-        if (statement.startsWith(QStringLiteral("--"))) {
-            const qsizetype end = statement.indexOf(QLatin1Char('\n'));
-            if (end < 0) return true;
-            statement.remove(0, end + 1);
-        } else if (statement.startsWith(QStringLiteral("/*"))) {
-            const qsizetype end = statement.indexOf(QStringLiteral("*/"), 2);
-            if (end < 0) return false;
-            statement.remove(0, end + 2);
-        } else break;
-        statement = statement.trimmed();
-    }
-    const QString first = statement.section(QRegularExpression(QStringLiteral("\\s+|;")), 0, 0).toUpper();
-    return first == QStringLiteral("SELECT") || first == QStringLiteral("EXPLAIN");
-}
+
 }
 
 DatabasePage::DatabasePage(IDatabaseReferenceRepository& references, ISqliteConnectionFactory& factory,
@@ -358,90 +341,6 @@ void DatabasePage::openSelected()
     updateModeUi();
 }
 
-void DatabasePage::connectSession()
-{
-    connect(m_session, &IDatabaseSession::operationFailed, this, [this](const QString& message) {
-        if (m_loadingTable) {
-            m_selectedTable = m_tableModel->tableName();
-            m_currentColumns = m_tableModel->columnMetadata();
-        }
-        m_loadingTable = false;
-        updateModeUi();
-        m_status->setText(message);
-        emit databaseOperationFailed(message);
-    });
-    connect(m_session, &IDatabaseSession::openFinished, this, [this](bool success, const QString& message, DatabaseOpenMode mode) {
-        m_sessionOpen = success;
-        m_readWrite = success && mode == DatabaseOpenMode::ReadWrite;
-        if (m_readWrite) m_tableModel->setEditMode(true);
-        m_status->setText(message);
-        if (success) m_session->requestSchema();
-        updateModeUi();
-    });
-    connect(m_session, &IDatabaseSession::schemaReady, this, &DatabasePage::loadSchema);
-    connect(m_session, &IDatabaseSession::columnsReady, this, [this](const QString& table, const QVector<DatabaseColumn>& columns, bool withoutRowId) {
-        if (table != m_selectedTable) return;
-        m_currentColumns = columns; m_withoutRowId = withoutRowId; requestPage(0, true);
-    });
-    connect(m_session, &IDatabaseSession::pageReady, this, [this](const QString& table, const DatabasePageResult& page) {
-        if (table != m_selectedTable) return;
-        m_tableModel->setPage(table, page, m_currentColumns);
-        m_loadingTable = false;
-        if (page.primaryKeyColumns.isEmpty())
-            m_status->setText(page.withoutRowId
-                ? tr("Page loaded. This table has no stable row key; paging can shift when another application changes it.")
-                : tr("Page loaded using SQLite rowid. External writes can shift offset-based pages."));
-        else m_status->setText(tr("Loaded %1 rows from offset %2.").arg(page.rows.size()).arg(page.offset));
-        updateModeUi();
-    });
-    connect(m_session, &IDatabaseSession::rowCountReady, this, [this](const QString&, qint64 count) { m_status->setText(tr("Row count: %1").arg(count)); });
-    connect(m_session, &IDatabaseSession::queryReady, this, [this](const DatabaseQueryResult& result) {
-        m_queryModel->clear();
-        m_queryModel->setHorizontalHeaderLabels(result.columns);
-        for (const auto& row : result.rows) {
-            QList<QStandardItem*> items;
-            for (const auto& value : row) items.append(new QStandardItem(!value.isValid() || value.isNull() ? QStringLiteral("NULL")
-                : value.metaType().id() == QMetaType::QByteArray ? tr("[BLOB, %1 bytes]").arg(value.toByteArray().size()) : value.toString()));
-            m_queryModel->appendRow(items);
-        }
-        m_status->setText(result.message.isEmpty() ? tr("Query completed in %1 ms; %2 rows returned%3.").arg(result.durationMs).arg(result.rows.size()).arg(result.truncated ? tr(" (result capped)") : QString()) : result.message);
-    });
-    connect(m_session, &IDatabaseSession::backupFinished, this, [this](bool success, const QString& message, const QString&) {
-        if (!success) { m_status->setText(message); QMessageBox::warning(this, tr("Backup failed"), message); return; }
-        m_status->setText(message);
-        connect(m_session, &IDatabaseSession::closed, this, [this] {
-            m_sessionOpen = false;
-            m_session->open(m_currentReference->filePath, DatabaseOpenMode::ReadWrite);
-        }, Qt::SingleShotConnection);
-        m_session->close();
-    });
-    connect(m_session, &IDatabaseSession::commitFinished, this, [this](bool success, const QString& message) {
-        m_commitPending = false;
-        m_status->setText(message);
-        if (success && !m_selectedTable.isEmpty()) {
-            m_loadingTable = true;
-            m_session->requestSchema(); m_session->requestColumns(m_selectedTable);
-        }
-        updateModeUi();
-    });
-}
-
-void DatabasePage::closeSession()
-{
-    if (m_session) {
-        disconnect(m_session, nullptr, this, nullptr);
-        m_session->close();
-        m_session->deleteLater();
-        m_session = nullptr;
-    }
-    m_sessionOpen = false; m_readWrite = false; m_currentReference.reset(); m_selectedTable.clear();
-    m_loadingTable = false; m_commitPending = false;
-    m_tableModel->setEditMode(false);
-    m_schemaModel->clear(); m_tableModel->setPage({}, {}, {}); m_queryModel->clear();
-    m_status->setText(tr("Database connection closed."));
-    updateModeUi();
-}
-
 void DatabasePage::loadSchema(QVector<DatabaseSchemaObject> objects)
 {
     m_schemaModel->clear(); m_schemaModel->setHorizontalHeaderLabels({tr("Database schema")});
@@ -476,83 +375,6 @@ void DatabasePage::requestPage(int offset, bool discardConfirmed)
         updateModeUi();
         m_session->requestPage(m_selectedTable, offset, m_pageSize->currentData().toInt(), m_sortColumn, m_sortAscending);
     }
-}
-
-void DatabasePage::runQuery(bool script)
-{
-    if (!m_session || !m_sessionOpen) return;
-    const QString sql = m_sqlEditor->textCursor().hasSelection() ? m_sqlEditor->textCursor().selectedText() : m_sqlEditor->toPlainText();
-    if (sql.trimmed().isEmpty()) return;
-    const bool readOnly = appearsReadOnly(sql);
-    if (script && QMessageBox::warning(this, tr("Run SQL script"),
-            tr("A script can change or delete data and schema. Continue?"), QMessageBox::Yes | QMessageBox::Cancel) != QMessageBox::Yes) return;
-    if (!script && !readOnly && QMessageBox::warning(this, tr("Potentially mutating SQL"),
-            tr("This statement may change data or schema. Continue?"), QMessageBox::Yes | QMessageBox::Cancel) != QMessageBox::Yes) return;
-    if (m_queryHistoryEnabled) {
-        m_queryHistoryEntries.removeAll(sql);
-        m_queryHistoryEntries.prepend(sql);
-        while (m_queryHistoryEntries.size() > m_queryHistoryLimit) m_queryHistoryEntries.removeLast();
-        const QSignalBlocker blocker(m_queryHistory);
-        m_queryHistory->clear(); m_queryHistory->addItems(m_queryHistoryEntries); m_queryHistory->setCurrentIndex(0);
-    }
-    m_session->requestQuery(sql, script);
-}
-
-void DatabasePage::enableEditMode()
-{
-    if (!m_sessionOpen || !m_currentReference || m_selectedTable.isEmpty()) return;
-    if (m_withoutRowId && m_tableModel->hasStableIdentity() == false) {
-        QMessageBox::information(this, tr("Stable identity required"), tr("This table has no declared primary key. Editing is disabled to prevent ambiguous updates.")); return;
-    }
-    if (!m_tableModel->hasStableIdentity()) {
-        QMessageBox::information(this, tr("Stable identity required"), tr("This table has no declared primary key. Editing is disabled to prevent ambiguous updates.")); return;
-    }
-    if (m_readWrite) { m_tableModel->setEditMode(true); updateModeUi(); return; }
-    const QFileInfo file(m_currentReference->filePath);
-    const QString suggestion = file.dir().filePath(file.completeBaseName() + QStringLiteral("-pre-edit-")
-        + QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd-HHmmss")) + QStringLiteral(".sqlite"));
-    const QString backup = QFileDialog::getSaveFileName(this, tr("Create pre-edit backup"), suggestion, tr("SQLite database (*.sqlite *.db)"));
-    if (backup.isEmpty()) return;
-    if (QFileInfo::exists(backup)) { QMessageBox::warning(this, tr("Backup already exists"), tr("Choose a new backup file path; existing files are not overwritten.")); return; }
-    m_status->setText(tr("Creating backup before enabling edits…"));
-    m_session->requestBackup(backup);
-}
-
-void DatabasePage::leaveEditMode()
-{
-    m_tableModel->setEditMode(false);
-    if (m_tableModel->hasPendingChanges()) requestPage(m_tableModel->pageOffset(), true);
-    updateModeUi();
-}
-
-void DatabasePage::updateModeUi()
-{
-    const bool busy = m_loadingTable || m_commitPending;
-    m_table->setEnabled(!busy);
-    const bool canEdit = m_sessionOpen && !busy && !m_selectedTable.isEmpty() && m_tableModel->hasStableIdentity();
-    m_modeBadge->setText(!m_sessionOpen ? tr("Closed") : m_readWrite ? tr("Read/Write") : tr("Read-Only"));
-    m_editModeButton->setEnabled(canEdit);
-    m_editModeButton->setText(m_tableModel->hasEditMode() ? tr("Disable Edit Mode") : tr("Enable Edit Mode…"));
-    m_addRowButton->setEnabled(m_tableModel->hasEditMode() && canEdit);
-    m_deleteRowsButton->setEnabled(m_tableModel->hasEditMode() && canEdit && !m_table->selectionModel()->selectedRows().isEmpty());
-    m_commitButton->setEnabled(m_sessionOpen && !busy && m_readWrite && m_tableModel->hasPendingChanges());
-    m_rollbackButton->setEnabled(!busy && m_tableModel->hasPendingChanges());
-    m_previousPage->setEnabled(m_sessionOpen && !busy && m_tableModel->pageOffset() > 0);
-    m_nextPage->setEnabled(m_sessionOpen && !busy && m_tableModel->hasMore());
-    m_pageSize->setEnabled(m_sessionOpen && !busy);
-    m_databaseCombo->setEnabled(!m_sessionOpen || !m_currentReference);
-}
-
-bool DatabasePage::confirmDiscardPendingChanges()
-{
-    if (m_commitPending) {
-        m_status->setText(tr("Wait for the current commit to finish before leaving this table."));
-        return false;
-    }
-    if (!m_tableModel->hasPendingChanges()) return true;
-    return QMessageBox::warning(this, tr("Discard pending database changes?"),
-        tr("This action will discard your pending edits, inserts, and deletes. Commit them first to keep them."),
-        QMessageBox::Discard | QMessageBox::Cancel, QMessageBox::Cancel) == QMessageBox::Discard;
 }
 
 } // namespace devhub::presentation::databases

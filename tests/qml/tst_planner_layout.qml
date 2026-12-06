@@ -45,6 +45,8 @@ Item {
         property var milestones: [{ id: "release", title: "First release", description: "", startDate: "", dueDate: "",
             completed: false, progress: 0, completedTaskCount: 0, taskCount: 0 }]
         property var branchOptions: []
+        property string gitActivityStatus: ""
+        property var gitCommitSuggestions: []
         property var serviceOptions: []
         property var buildProfileOptions: []
         property bool branchLoading: false
@@ -70,6 +72,11 @@ Item {
         signal workspaceNoteMetadataChanged(string workspaceId)
         function clearError() { error = "" }
         function dependencyChoices(taskId) { return [] }
+        function taskDetails(taskId) { return { taskId: taskId, title: "Fixture task", gitBranch: "feature/test" } }
+        function timeEntries(taskId) { return [] }
+        function activityEvents(taskId, filter) { return [] }
+        function gitCommitAssociations(taskId) { return [] }
+        function taskReferenceForTask(taskId) { return "" }
         function countForDate(date) { return 0 }
         function linkedNotes(taskId) { return [] }
         function searchNotesForLink(taskId, query) { return [] }
@@ -112,7 +119,7 @@ Item {
         function settle() { wait(40) }
         function dialog(name) { return findChild(panel, name) }
         function init() {
-            failOnWarning(/ReferenceError|Unable to assign|Binding loop/)
+            failOnWarning(/ReferenceError|TypeError|Unable to assign|Binding loop/)
             fixture.Window.window.width = 1160; fixture.Window.window.height = 820
             fixture.width = 1160; fixture.height = 820
             panel.width = fixture.width - 40
@@ -135,6 +142,24 @@ Item {
             var detached = unhostedPanel.createObject(null)
             verify(detached !== null)
             detached.destroy()
+        }
+        function test_workspaceChangeClosesExtractedDialogs() {
+            var details = dialog("plannerTaskDetails")
+            plannerController.openTaskDetailsRequested("fixture-task")
+            tryCompare(details, "opened", true)
+            compare(panel.detail.taskId, "fixture-task")
+
+            plannerController.workspaceId = "other-workspace"
+            plannerController.changed()
+            tryCompare(details, "visible", false)
+
+            mouseClick(findChild(panel, "plannerMilestonesButton"))
+            var milestones = dialog("plannerMilestoneManager")
+            tryCompare(milestones, "opened", true)
+
+            plannerController.workspaceId = "fixture-workspace"
+            plannerController.changed()
+            tryCompare(milestones, "visible", false)
         }
         function test_headerFits(data) {
             panel.width = data.width

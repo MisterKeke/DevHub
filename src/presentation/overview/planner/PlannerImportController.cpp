@@ -1,4 +1,5 @@
 #include "PlannerImportController.h"
+#include "PlannerImportStreamer.h"
 
 #include "../../../application/assistant/AssistantToolRuntime.h"
 #include "../../../application/authentication/SessionController.h"
@@ -11,11 +12,8 @@
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QMetaObject>
-#include <QMutex>
-#include <QMutexLocker>
 #include <QPointer>
 #include <QSqlError>
-#include <QWaitCondition>
 #include <QUuid>
 #include <QWidget>
 
@@ -379,35 +377,24 @@ void PlannerImportController::startImport(bool allowAdditionalCopies)
     application::tasks::TaskRequest request;
     request.moduleKey = QStringLiteral("planner-somethingqt-import");
     QPointer<PlannerImportController> self(this);
+    const QPointer<QObject> receiver(this);
     m_importHandle = m_scheduler.submit<ReaderStream>(request,
-        [self, path, identity, selection, destination, allowAdditionalCopies](const TaskContext& context) {
-            return shared::common::Result<ReaderStream>::success(Reader::forEachTask(
-                path, identity, selection, context.cancellationToken,
-                [self, destination, allowAdditionalCopies, cancellation = context.cancellationToken](PlannerTask task) mutable {
-                    if (!self || cancellation.isCancellationRequested()) return false;
-                    struct Ack final { QMutex mutex; QWaitCondition ready; bool done = false; bool keepGoing = false; };
-                    auto ack = std::make_shared<Ack>();
-                    const bool invoked = QMetaObject::invokeMethod(self.data(), [self, ack, task = std::move(task), destination, allowAdditionalCopies, cancellation]() mutable {
-                        const bool keepGoing = self && self->commitOne(std::move(task), destination, allowAdditionalCopies, cancellation);
-                        QMutexLocker lock(&ack->mutex);
-                        ack->keepGoing = keepGoing;
-                        ack->done = true;
-                        ack->ready.wakeAll();
-                    }, Qt::QueuedConnection);
-                    if (!invoked) return false;
-                    QMutexLocker lock(&ack->mutex);
-                    while (!ack->done && !cancellation.isCancellationRequested())
-                        ack->ready.wait(&ack->mutex, 50);
-                    return ack->done && ack->keepGoing;
-                }, [self](qint64 current, qint64 total) {
+        [self, receiver, path, identity, selection, destination, allowAdditionalCopies](const TaskContext& context) {
+            const auto stream = PlannerImportStreamer::stream(
+                receiver, path, identity, selection, context.cancellationToken,
+                [self, destination, allowAdditionalCopies](PlannerTask task,
+                    const CancellationToken& cancellation) mutable {
+                    return self && self->commitOne(std::move(task), destination,
+                                                   allowAdditionalCopies, cancellation);
+                },
+                [self](qint64 current, qint64 total) {
                     if (!self) return;
-                    QMetaObject::invokeMethod(self.data(), [self, current, total] {
-                        if (!self) return;
-                        self->m_progress = total > 0 ? static_cast<int>((current * 100) / total) : 100;
-                        self->m_progressMessage = self->tr("Processed %1 of %2 source tasks").arg(current).arg(total);
-                        self->emit changed();
-                    }, Qt::QueuedConnection);
-                }));
+                    self->m_progress = total > 0 ? static_cast<int>((current * 100) / total) : 100;
+                    self->m_progressMessage = self->tr("Processed %1 of %2 source tasks")
+                                                  .arg(current).arg(total);
+                    self->emit changed();
+                });
+            return shared::common::Result<ReaderStream>::success(stream);
         }, [self, generation](TaskOutcome<ReaderStream> outcome) {
             if (!self || generation != self->m_importGeneration) return;
             self->m_importHandle.reset(); self->m_importing = false;
