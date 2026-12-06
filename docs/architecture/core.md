@@ -43,3 +43,16 @@ exit preserves `aboutToQuit` and normal owner destruction without repeating the
 already accepted transition guards. The `devhub.shutdown` subprocess tests cover
 immediate/delayed completion, the deadline, repeated closes, and a cancelled
 initial close with an actual `QApplication` event loop.
+
+`ApplicationBootstrapper` remains the sole application composition root. `MainWindow`
+owns the shell widgets, QML context properties, window events and module navigation.
+Workspace reload, restore, creation and activation are grouped in
+`MainWindowWorkspaceCoordination.cpp`; shell quick actions are grouped in
+`MainWindowQuickActions.cpp`. These implementation units use the same injected
+`WorkspaceManager`, `WorkspaceContext`, `ServiceCoordinator`, and
+`BuildExecutionCoordinator` as the module UI. They do not create a second workspace
+store or operation path. Workspace switching still passes the notes/database
+transition guards before `WorkspaceContext` changes.
+
+The cross-phase review and validation results are recorded in
+[`targeted-refactoring-review-2026-12-07.md`](targeted-refactoring-review-2026-12-07.md).

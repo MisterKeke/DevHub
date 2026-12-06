@@ -222,6 +222,8 @@ add_library(devhub_planner STATIC
     src/infrastructure/planner/SomethingQtImportReader.h
     src/infrastructure/planner/SomethingQtImportReader.cpp
     src/infrastructure/planner/SqlPlannerRepository.cpp
+    src/infrastructure/planner/SqlPlannerRepositoryTaskRelations.cpp
+    src/infrastructure/planner/SqlPlannerRepositoryHistory.cpp
     src/infrastructure/planner/SqlPlannerActivityRepository.cpp
 )
 target_include_directories(devhub_planner PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
@@ -316,6 +318,8 @@ add_executable(devhub WIN32
     src/presentation/shell/MainWindowPlannerConnections.cpp
     src/presentation/shell/MainWindowPlannerServices.cpp
     src/presentation/shell/MainWindowWorkspaceActions.cpp
+    src/presentation/shell/MainWindowWorkspaceCoordination.cpp
+    src/presentation/shell/MainWindowQuickActions.cpp
     src/presentation/shell/ModuleNavigation.h
     src/presentation/overview/OverviewPage.cpp
     src/presentation/overview/planner/PlannerTaskModel.cpp
@@ -326,6 +330,10 @@ add_executable(devhub WIN32
     src/presentation/overview/planner/PlannerTaskEditorPayload.h
     src/presentation/overview/planner/PlannerTaskEditorPayload.cpp
     src/presentation/overview/planner/PlannerController.cpp
+    src/presentation/overview/planner/PlannerControllerGitActivity.cpp
+    src/presentation/overview/planner/PlannerControllerLinkedNotes.cpp
+    src/presentation/overview/planner/PlannerControllerLinkedActions.cpp
+    src/presentation/overview/planner/PlannerControllerMutations.cpp
     src/presentation/overview/planner/PlannerImportController.h
     src/presentation/overview/planner/PlannerImportStreamer.h
     src/presentation/overview/planner/PlannerImportStreamer.cpp

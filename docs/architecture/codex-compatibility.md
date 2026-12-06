@@ -280,3 +280,24 @@ debugger overhead. The eight targeted Assistant/settings/tool suites passed 500
 checks, with two unrelated native opt-in tests skipped. External evidence files
 are diagnostic only; the application still acquires its own session evidence via
 **Verify runtime restrictions**.
+
+## Client request and protocol units
+
+`CodexRequestTracker` owns request IDs and their operation, deadline, runtime
+generation, account epoch and expected thread. `CodexClient` still controls
+admission, transport sends, protocol decisions and connection state. The client
+registers before sending so synchronous test transports remain supported; taking
+a request removes it once before completion callbacks run. Deadline discovery is
+non-mutating, after which the client takes and completes each request on its
+existing event-driven timer. Disconnect drains all tracked requests before
+emitting callbacks, preserving reconnect and stale-generation behavior.
+
+Incoming message dispatch, response correlation and response-shape validation
+are grouped in `CodexClientProtocol.cpp`. Thread, turn and item decoding remains
+in `CodexClientDecoding.cpp`; process, runtime-profile, schema, compatibility and
+write-queue behavior continue to use their existing components. The request
+tracker does not introduce a second connection state, alter message formats or
+relax runtime admission.
+
+See [`targeted-refactoring-review-2026-12-07.md`](targeted-refactoring-review-2026-12-07.md)
+for the cross-phase review and validation results.

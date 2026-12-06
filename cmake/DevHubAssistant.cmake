@@ -37,7 +37,11 @@ set(DEVHUB_ASSISTANT_SOURCES
     src/infrastructure/codex/CodexProcess.cpp
     src/infrastructure/codex/CodexClient.h
     src/infrastructure/codex/CodexClient.cpp
+    src/infrastructure/codex/CodexClientSupport.h
     src/infrastructure/codex/CodexClientDecoding.cpp
+    src/infrastructure/codex/CodexClientProtocol.cpp
+    src/infrastructure/codex/CodexRequestTracker.h
+    src/infrastructure/codex/CodexRequestTracker.cpp
     src/infrastructure/codex/CodexRuntimeProfile.h
     src/infrastructure/codex/CodexRuntimeProfile.cpp
     src/infrastructure/codex/CodexWireContract.h

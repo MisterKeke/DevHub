@@ -3,6 +3,7 @@
 #include "application/assistant/ICodexClient.h"
 #include "CodexWireContract.h"
 #include "CodexBehaviorVerifier.h"
+#include "CodexRequestTracker.h"
 #include <QElapsedTimer>
 #include <QFileSystemWatcher>
 #include <QHash>
@@ -36,7 +37,7 @@ public:
     void cancelCompatibilityVerification() override { m_behaviorVerifier.cancel(); }
     [[nodiscard]] bool canSend() const override;
     [[nodiscard]] bool canStartConversation() const override;
-    [[nodiscard]] int pendingRequestCount() const { return static_cast<int>(m_pending.size()); }
+    [[nodiscard]] int pendingRequestCount() const { return m_requests.size(); }
     [[nodiscard]] quint64 ignoredMessageCount() const { return m_ignored; }
     [[nodiscard]] application::assistant::CodexAccount account() const override
     { return m_accountRefreshPending && m_account.mode == application::assistant::CodexAccountMode::ChatGpt
@@ -47,16 +48,8 @@ public:
     [[nodiscard]] bool configureDynamicTools(QJsonArray specifications) override;
     [[nodiscard]] bool resolveDynamicToolCall(const QJsonValue& requestId, const QJsonObject& response) override;
 private:
-    enum class Operation { Initialize, Account, LoginStart, LoginCancel, Models, Config, Requirements, Features, Hooks, Mcp, Plugins,
-        ThreadStart, ThreadResume, ThreadRead, TurnStart, TurnInterrupt };
-    struct Pending {
-        Operation operation;
-        qint64 deadline;
-        quint64 generation;
-        quint64 accountEpoch;
-        QString expectedThread;
-        QString argument;
-    };
+    using Operation = CodexRequestTracker::Operation;
+    using Pending = CodexRequestTracker::Pending;
     [[nodiscard]] shared::common::Result<qint64> request(Operation operation, QJsonValue params,
         QString expectedThread = {}, QString argument = {});
     [[nodiscard]] bool hasPending(Operation operation) const;
@@ -106,7 +99,7 @@ private:
     QSet<QString> m_sessionBehaviorEvidence;
     quint64 m_behaviorVerificationGeneration = 0;
     bool m_automaticVerificationAttempted = false;
-    QHash<qint64, Pending> m_pending;
+    CodexRequestTracker m_requests;
     QHash<QByteArray, QByteArray> m_serverRequests;
     QSet<QByteArray> m_resolvedServerRequests;
     QHash<QString, application::assistant::CodexItem> m_items;

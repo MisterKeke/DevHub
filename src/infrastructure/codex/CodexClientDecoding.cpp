@@ -1,4 +1,4 @@
-#include "CodexClient.h"
+#include "CodexClientSupport.h"
 
 #include <QDir>
 #include <QFileInfo>
@@ -8,14 +8,7 @@ namespace devhub::infrastructure::codex {
 using namespace application::assistant;
 using domain::errors::AppError;
 using domain::errors::ErrorCode;
-namespace {
-AppError error(ErrorCode code, const QString& message)
-{
-    return AppError::failure(code, domain::errors::ErrorCategory::Process, message, {}, QStringLiteral("codex.client"));
-}
-bool stringId(const QString& id) { return !id.isEmpty() && id.size() <= 512; }
-bool terminal(CodexTurnStatus status) { return status != CodexTurnStatus::InProgress; }
-} // namespace
+using namespace codex_client_detail;
 
 bool CodexClient::decodeItem(const QJsonObject& value, const QString& threadId, const QString& turnId, CodexItem& item) const
 {

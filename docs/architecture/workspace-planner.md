@@ -561,3 +561,27 @@ service stdout/stderr. Existing manual time entries remain independent and are n
 commit spacing. PR URLs are retained as linked references without remote status lookup. Build/test
 results have a filter-ready event type but no producer because this application has no structured
 Build & Test module.
+
+## Persistence and controller implementation units
+
+The public `SqlPlannerRepository` remains the single implementation of
+`IPlannerRepository`. Its task create/update/list and optimistic revision paths
+remain in `SqlPlannerRepository.cpp`; tag, subtask and dependency persistence is
+grouped in `SqlPlannerRepositoryTaskRelations.cpp`; time entries, action history
+and milestones are grouped in `SqlPlannerRepositoryHistory.cpp`. The internal
+`SqlPlannerRepositoryPrivate.h` contains shared SQL helpers. All units use the
+same `InternalDatabaseManager` connection, account and workspace predicates,
+transaction guard, rollback behavior, and expected-revision checks. The extraction
+does not change the schema, public callers, transaction boundaries, or query
+shape.
+
+The QML-facing `PlannerController` remains the single presentation facade and
+continues to own the models and workspace-scoped load generation. Its Git
+activity, linked notes, linked service/build actions and task/milestone/time
+mutations are grouped in `PlannerControllerGitActivity.cpp`,
+`PlannerControllerLinkedNotes.cpp`, `PlannerControllerLinkedActions.cpp`, and
+`PlannerControllerMutations.cpp`. These units retain the existing injected
+application services and preserve model refresh and late-result behavior.
+
+The architectural review, line counts and regression validation are summarized
+in [`targeted-refactoring-review-2026-12-07.md`](targeted-refactoring-review-2026-12-07.md).

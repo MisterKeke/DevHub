@@ -50,6 +50,15 @@ set_tests_properties(devhub.module-navigation PROPERTIES TIMEOUT 30
 
 include(AssistantTests.cmake)
 
+qt_add_executable(devhub_codex_request_tracker_tests
+    codex_request_tracker_test.cpp
+    ../src/infrastructure/codex/CodexRequestTracker.h
+    ../src/infrastructure/codex/CodexRequestTracker.cpp)
+target_include_directories(devhub_codex_request_tracker_tests PRIVATE ../src)
+target_link_libraries(devhub_codex_request_tracker_tests PRIVATE Qt6::Core Qt6::Test project_options project_warnings)
+add_test(NAME devhub.codex-request-tracker COMMAND devhub_codex_request_tracker_tests)
+set_tests_properties(devhub.codex-request-tracker PROPERTIES TIMEOUT 15)
+
 qt_add_executable(devhub_file_browser_ui_tests
     file_browser_ui_test.cpp
     ../src/presentation/files/FileBrowserPage.h
@@ -170,6 +179,10 @@ qt_add_executable(devhub_planner_ui_tests
     ../src/presentation/overview/planner/PlannerTaskEditorPayload.cpp
     ../src/presentation/overview/planner/PlannerTaskEditorPayload.h
     ../src/presentation/overview/planner/PlannerController.cpp
+    ../src/presentation/overview/planner/PlannerControllerGitActivity.cpp
+    ../src/presentation/overview/planner/PlannerControllerLinkedNotes.cpp
+    ../src/presentation/overview/planner/PlannerControllerLinkedActions.cpp
+    ../src/presentation/overview/planner/PlannerControllerMutations.cpp
     ../src/presentation/overview/planner/PlannerTaskModel.cpp
     ../src/application/git/GitExecutableLocator.cpp
     ../src/application/git/GitCommandRunner.cpp
