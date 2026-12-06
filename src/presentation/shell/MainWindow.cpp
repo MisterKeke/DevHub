@@ -1,5 +1,7 @@
 #include "MainWindow.h"
 #include "ModuleNavigation.h"
+#include "ModuleNavigationController.h"
+#include "WorkspaceOverviewController.h"
 
 #include "../authentication/AuthenticationWidgets.h"
 #include "../authentication/ChangePasswordDialog.h"
@@ -542,6 +544,8 @@ MainWindow::MainWindow(application::authentication::SessionController& session,
     m_pageHost = new devhub::presentation::widgets::CurrentPageStack(content);
     m_pageHost->setObjectName(QStringLiteral("mainPageHost"));
     m_overviewComposer = new application::overview::OverviewStateComposer(this);
+    m_workspaceOverview = new WorkspaceOverviewController(*m_overviewComposer, m_workspaceContext,
+        m_serviceCoordinator, portMonitor, m_redactor, this);
     m_overviewPage = new devhub::presentation::overview::OverviewPage(*m_commandRegistry, m_pageHost);
     m_plannerController = new devhub::presentation::overview::planner::PlannerController(
         plannerService, m_settingsService, m_workspaceContext, this, &m_scheduler, &taskNoteLinks,
@@ -798,14 +802,12 @@ MainWindow::MainWindow(application::authentication::SessionController& session,
     connect(portPage, &devhub::presentation::ports::PortPage::openWorkspaceRequested,
             this, [this](const QString& workspaceId) { activateWorkspace(workspaceId); });
     connect(&m_workspaceContext, &application::workspaces::WorkspaceContext::workspaceChanged,
-            this, [this, gitPage, githubPage, servicePage, logsPage, databasePage, filesPage, &portMonitor](const QString& workspaceId, const QString& path) {
+            this, [this, gitPage, githubPage, servicePage, logsPage, databasePage, filesPage](const QString& workspaceId, const QString& path) {
         cancelPendingPlannerServiceStarts();
         refreshPlannerServiceOptions(workspaceId);
         refreshPlannerBuildOptions(workspaceId);
         const auto& active = m_workspaceContext.activeWorkspace();
         m_restartButton->setEnabled(active.has_value());
-        m_observedLogBytes = 0;
-        m_recentLogLines.clear();
         m_workspaceTitle->setText(active ? active->displayName() : tr("DevHub"));
         m_workspacePath->setText(active ? path : tr("Select a workspace to get started"));
         setWindowTitle(active ? QStringLiteral("%1 — DevHub").arg(active->displayName()) : QStringLiteral("DevHub"));
@@ -816,68 +818,7 @@ MainWindow::MainWindow(application::authentication::SessionController& session,
         commandContext.workspaceName = active ? active->displayName() : QString{};
         commandContext.workspacePath = path;
         m_commandRegistry->setContext(commandContext);
-        m_overviewComposer->setWorkspace(workspaceId, commandContext.workspaceName, path);
-        const auto section = [](QString id, QString title, QString summary, QStringList actions = {},
-                                QString error = {}, QStringList details = {},
-                                QString status = {}, QString tone = {}) {
-            application::overview::OverviewSection value;
-            value.id = std::move(id); value.title = std::move(title); value.summary = std::move(summary);
-            value.actions = std::move(actions); value.error = std::move(error);
-            value.details = std::move(details); value.statusLabel = std::move(status);
-            value.statusTone = std::move(tone);
-            return value;
-        };
-        if (active) {
-            m_overviewComposer->updateSection(section(QStringLiteral("git"), tr("Git status"),
-                tr("Refresh Git to inspect the current branch and working tree."), {QStringLiteral("nav.git")}, {},
-                {tr("Branch, sync, and changed files appear after refresh.")}, tr("Needs refresh"), QStringLiteral("info")));
-            const auto serviceStates = m_serviceCoordinator.states();
-            int running = 0; int failed = 0;
-            QStringList serviceDetails;
-            for (const auto& state : serviceStates) {
-                running += state.lifecycle == application::services::ServiceLifecycleState::Running ? 1 : 0;
-                failed += state.lifecycle == application::services::ServiceLifecycleState::Failed ? 1 : 0;
-                if (serviceDetails.size() < 4) {
-                    QString lifecycle = tr("Stopped");
-                    switch (state.lifecycle) {
-                    case application::services::ServiceLifecycleState::Starting: lifecycle = tr("Starting"); break;
-                    case application::services::ServiceLifecycleState::Running: lifecycle = tr("Running"); break;
-                    case application::services::ServiceLifecycleState::Stopping: lifecycle = tr("Stopping"); break;
-                    case application::services::ServiceLifecycleState::Failed: lifecycle = tr("Failed"); break;
-                    case application::services::ServiceLifecycleState::Stopped: break;
-                    }
-                    serviceDetails.append(tr("%1  ·  %2").arg(state.definition.name, lifecycle));
-                }
-            }
-            m_overviewComposer->updateSection(section(QStringLiteral("services"), tr("Services and run"),
-                tr("%1 running · %2 failed · %3 tracked").arg(running).arg(failed).arg(serviceStates.size()),
-                {QStringLiteral("nav.services"), QStringLiteral("workspace.terminal")}, {}, serviceDetails,
-                failed > 0 ? tr("Attention") : running > 0 ? tr("Running") : tr("Stopped"),
-                failed > 0 ? QStringLiteral("error") : running > 0 ? QStringLiteral("success") : QStringLiteral("warning")));
-            const auto portRecords = portMonitor.records();
-            const int openPorts = static_cast<int>(portRecords.size());
-            QStringList portDetails;
-            for (const auto& record : portRecords) {
-                if (portDetails.size() >= 4) break;
-                const QString processName = record.processName.isEmpty() ? tr("Unknown process") : record.processName;
-                portDetails.append(tr("%1  ·  %2  ·  %3")
-                    .arg(record.localPort).arg(application::ports::protocolName(record.protocol), processName));
-            }
-            m_overviewComposer->updateSection(section(QStringLiteral("ports"), tr("Open ports"),
-                tr("%1 open port record(s) in the latest scan.").arg(openPorts),
-                {QStringLiteral("nav.ports"), QStringLiteral("ports.refresh")}, {}, portDetails,
-                openPorts > 0 ? tr("Listening") : tr("Clear"),
-                openPorts > 0 ? QStringLiteral("success") : QStringLiteral("info")));
-            m_overviewComposer->updateSection(section(QStringLiteral("logs"), tr("Recent logs"),
-                tr("%1 bytes of service output received this session.").arg(m_observedLogBytes),
-                {QStringLiteral("nav.logs")}, {}, m_recentLogLines,
-                m_recentLogLines.isEmpty() ? tr("Waiting") : tr("Live"),
-                m_recentLogLines.isEmpty() ? QStringLiteral("info") : QStringLiteral("success")));
-        } else {
-            for (const QString& id : {QStringLiteral("git"), QStringLiteral("services"), QStringLiteral("ports"),
-                                      QStringLiteral("logs"), QStringLiteral("database"), QStringLiteral("notes")})
-                m_overviewComposer->removeSection(id);
-        }
+        m_workspaceOverview->setWorkspace(workspaceId, commandContext.workspaceName, path, active.has_value());
         gitPage->setWorkspacePath(path, active ? std::optional<QUuid>{QUuid::fromString(active->id().toString())} : std::nullopt);
         githubPage->setWorkspace(active ? std::optional<QUuid>{QUuid::fromString(active->id().toString())} : std::nullopt);
         servicePage->setWorkspace(workspaceId, path);
@@ -885,35 +826,15 @@ MainWindow::MainWindow(application::authentication::SessionController& session,
         if (m_buildTestPage) m_buildTestPage->setWorkspace(workspaceId, path);
         databasePage->setWorkspace(workspaceId, path);
         m_notesPage->setWorkspace(workspaceId);
-        if (active) {
-            m_overviewComposer->updateSection(section(QStringLiteral("database"), tr("Database"),
-                tr("%1 saved database reference(s).").arg(databasePage->referenceCount()),
-                {QStringLiteral("nav.database")}, {}, databasePage->referenceNames().mid(0, 4),
-                databasePage->referenceCount() > 0 ? tr("SQLite") : tr("No database"),
-                databasePage->referenceCount() > 0 ? QStringLiteral("success") : QStringLiteral("info")));
-            m_overviewComposer->updateSection(section(QStringLiteral("notes"), tr("Notes"),
-                tr("%1 notes and folders available.").arg(m_notesPage->nodeCount()),
-                {QStringLiteral("nav.notes")}, {}, m_notesPage->previewTitles(),
-                m_notesPage->nodeCount() > 0 ? tr("Available") : tr("Empty"),
-                m_notesPage->nodeCount() > 0 ? QStringLiteral("success") : QStringLiteral("info")));
-        }
+        m_workspaceOverview->setDatabaseAndNotes(active.has_value(), databasePage->referenceCount(),
+            databasePage->referenceNames().mid(0, 4), m_notesPage->nodeCount(), m_notesPage->previewTitles());
         filesPage->setWorkspace(workspaceId, path);
     });
     connect(m_overviewComposer, &application::overview::OverviewStateComposer::snapshotChanged,
             m_overviewPage, &devhub::presentation::overview::OverviewPage::setSnapshot);
-    connect(gitPage, &devhub::presentation::git::GitPage::overviewUpdated, this,
-        [this](const QString& summary, const QStringList& details,
-               const QString& status, const QString& tone) {
-            if (!m_workspaceContext.activeWorkspace()) return;
-            application::overview::OverviewSection section;
-            section.id = QStringLiteral("git");
-            section.title = tr("Git status");
-            section.summary = summary;
-            section.details = details;
-            section.statusLabel = status;
-            section.statusTone = tone;
-            section.actions = {QStringLiteral("nav.git")};
-            m_overviewComposer->updateSection(std::move(section));
+    m_workspaceOverview->connectModuleUpdates(*gitPage,
+        [this](const QString& serviceId, const application::services::ServiceRuntimeState& state) {
+            handlePlannerServiceState(serviceId, state);
         });
     connect(gitPage, &devhub::presentation::git::GitPage::operationFailed, this,
         [this](const QString& title, const QString& message) {
@@ -923,94 +844,6 @@ MainWindow::MainWindow(application::authentication::SessionController& session,
             draft.title = title; draft.message = message;
             draft.deduplicationKey = QStringLiteral("git-failure:%1").arg(title);
             (void)m_notificationService.post(std::move(draft));
-        });
-    connect(&m_serviceCoordinator, &application::services::ServiceCoordinator::stateChanged, this,
-        [this](const QString& serviceId, const application::services::ServiceRuntimeState& state) {
-            handlePlannerServiceState(serviceId, state);
-            if (!m_workspaceContext.activeWorkspace()) return;
-            const auto states = m_serviceCoordinator.states();
-            int running = 0; int failed = 0;
-            for (const auto& runtimeState : states) {
-                running += runtimeState.lifecycle == application::services::ServiceLifecycleState::Running ? 1 : 0;
-                failed += runtimeState.lifecycle == application::services::ServiceLifecycleState::Failed ? 1 : 0;
-            }
-            application::overview::OverviewSection section;
-            section.id = QStringLiteral("services"); section.title = tr("Services and run");
-            section.summary = tr("%1 running · %2 failed · %3 tracked").arg(running).arg(failed).arg(states.size());
-            for (const auto& service : states) {
-                if (section.details.size() >= 4) break;
-                QString lifecycle = tr("Stopped");
-                switch (service.lifecycle) {
-                case application::services::ServiceLifecycleState::Starting: lifecycle = tr("Starting"); break;
-                case application::services::ServiceLifecycleState::Running: lifecycle = tr("Running"); break;
-                case application::services::ServiceLifecycleState::Stopping: lifecycle = tr("Stopping"); break;
-                case application::services::ServiceLifecycleState::Failed: lifecycle = tr("Failed"); break;
-                case application::services::ServiceLifecycleState::Stopped: break;
-                }
-                section.details.append(tr("%1  ·  %2").arg(service.definition.name, lifecycle));
-            }
-            section.statusLabel = failed > 0 ? tr("Attention") : running > 0 ? tr("Running") : tr("Stopped");
-            section.statusTone = failed > 0 ? QStringLiteral("error")
-                : running > 0 ? QStringLiteral("success") : QStringLiteral("warning");
-            section.actions = {QStringLiteral("nav.services"), QStringLiteral("workspace.terminal")};
-            m_overviewComposer->updateSection(std::move(section));
-        });
-    connect(&portMonitor, &application::ports::PortMonitorService::recordsChanged, this,
-        [this](const QVector<application::ports::PortRecord>& records) {
-            if (!m_workspaceContext.activeWorkspace()) return;
-            application::overview::OverviewSection section;
-            section.id = QStringLiteral("ports"); section.title = tr("Open ports");
-            section.summary = tr("%1 open port record(s) in the latest scan.").arg(records.size());
-            for (const auto& record : records) {
-                if (section.details.size() >= 4) break;
-                const QString processName = record.processName.isEmpty() ? tr("Unknown process") : record.processName;
-                section.details.append(tr("%1  ·  %2  ·  %3")
-                    .arg(record.localPort).arg(application::ports::protocolName(record.protocol), processName));
-            }
-            section.statusLabel = records.isEmpty() ? tr("Clear") : tr("Listening");
-            section.statusTone = records.isEmpty() ? QStringLiteral("info") : QStringLiteral("success");
-            section.actions = {QStringLiteral("nav.ports"), QStringLiteral("ports.refresh")};
-            m_overviewComposer->updateSection(std::move(section));
-        });
-    connect(&portMonitor, &application::ports::PortMonitorService::refreshStarted, this,
-        [this] {
-            if (!m_workspaceContext.activeWorkspace()) return;
-            application::overview::OverviewSection section;
-            section.id = QStringLiteral("ports"); section.title = tr("Open ports");
-            section.summary = tr("Refreshing open ports…"); section.loading = true;
-            section.statusLabel = tr("Scanning"); section.statusTone = QStringLiteral("info");
-            section.actions = {QStringLiteral("nav.ports"), QStringLiteral("ports.refresh")};
-            m_overviewComposer->updateSection(std::move(section));
-        });
-    connect(&m_serviceCoordinator, &application::services::ServiceCoordinator::outputAvailable, this,
-        [this](const QString&, const QByteArray& bytes, bool) {
-            m_observedLogBytes += bytes.size();
-            const auto lines = QString::fromUtf8(bytes).split(QLatin1Char('\n'), Qt::SkipEmptyParts);
-            for (QString line : lines) {
-                line = m_redactor.redact(line.trimmed());
-                if (line.isEmpty()) continue;
-                m_recentLogLines.append(line.left(180));
-            }
-            while (m_recentLogLines.size() > 4) m_recentLogLines.removeFirst();
-            if (!m_workspaceContext.activeWorkspace()) return;
-            application::overview::OverviewSection section;
-            section.id = QStringLiteral("logs"); section.title = tr("Recent logs");
-            section.summary = tr("%1 bytes of service output received this session.").arg(m_observedLogBytes);
-            section.details = m_recentLogLines;
-            section.statusLabel = tr("Live"); section.statusTone = QStringLiteral("success");
-            section.actions = {QStringLiteral("nav.logs")};
-            m_overviewComposer->updateSection(std::move(section));
-        });
-    connect(&portMonitor, &application::ports::PortMonitorService::refreshFailed, this,
-        [this](const QString& message) {
-            if (!m_workspaceContext.activeWorkspace()) return;
-            application::overview::OverviewSection section;
-            section.id = QStringLiteral("ports"); section.title = tr("Open ports");
-            section.summary = tr("The latest scan failed; showing the previous cached results.");
-            section.error = message;
-            section.statusLabel = tr("Scan failed"); section.statusTone = QStringLiteral("error");
-            section.actions = {QStringLiteral("nav.ports"), QStringLiteral("ports.refresh")};
-            m_overviewComposer->updateSection(std::move(section));
         });
     connect(&m_serviceCoordinator, &application::services::ServiceCoordinator::stateChanged, this,
         [this](const QString&, const application::services::ServiceRuntimeState&) {
@@ -1131,14 +964,13 @@ MainWindow::MainWindow(application::authentication::SessionController& session,
     auto* moduleLayout = new QVBoxLayout(m_moduleWindow);
     moduleLayout->setContentsMargins(0, 0, 0, 0);
     moduleLayout->addWidget(m_pageHost);
-    connect(m_moduleWindow, &QDialog::finished, this, [this] {
+    m_moduleNavigation = new ModuleNavigationController(m_moduleWindow, m_pageHost, this);
+    connect(m_moduleNavigation, &ModuleNavigationController::moduleWindowClosed, this, [this] {
         if (m_quickModule == 0) return;
         m_quickModule = moduleRouteId(ModuleRoute::Overview);
         emit shellChanged();
     });
-    // This map follows logical route IDs. CurrentPageStack keeps its own insertion order;
-    // window/lastPage continues to store that stack position during shutdown.
-    m_modulePagesByRouteId = {
+    m_moduleNavigation->setPages({
         {moduleRouteId(ModuleRoute::Overview), m_overviewPage},
         {moduleRouteId(ModuleRoute::Git), gitPage},
         {moduleRouteId(ModuleRoute::Services), servicePage},
@@ -1151,7 +983,19 @@ MainWindow::MainWindow(application::authentication::SessionController& session,
         {moduleRouteId(ModuleRoute::Assistant), m_assistantPage},
         {moduleRouteId(ModuleRoute::BuildTest), m_buildTestPage},
         {moduleRouteId(ModuleRoute::GitHub), githubPage}
-    };
+    });
+    connect(m_moduleNavigation, &ModuleNavigationController::settingsRequested,
+            this, &MainWindow::openQuickSettings);
+    m_moduleNavigation->setNotesRefreshHandler([this] {
+        if (m_notesPage) m_notesPage->refreshLinkedTaskLinks(m_notesPage->currentNoteId());
+    });
+    m_moduleNavigation->setAssistantActivationHandler([this] {
+        if (m_assistantPage) m_assistantPage->activate();
+    });
+    connect(m_moduleNavigation, &ModuleNavigationController::routeSelected, this, [this](int routeId) {
+        m_quickModule = routeId;
+        emit shellChanged();
+    });
 
     auto* quickView = new QQuickView;
     quickView->setResizeMode(QQuickView::SizeRootObjectToView);
@@ -1176,10 +1020,9 @@ MainWindow::MainWindow(application::authentication::SessionController& session,
     updateHeaderForWidth();
     updateSessionPage(m_session.state());
     reloadWorkspaces();
-    const int restoredPage = m_settingsService.value(QStringLiteral("general/restoreLastPage")).toBool()
-        ? QSettings().value(QStringLiteral("window/lastPage"), 0).toInt() : 0;
-    if (isRestorableModuleRoute(restoredPage))
-        selectQuickModule(restoredPage);
+    QSettings moduleSettings;
+    (void)m_moduleNavigation->restore(moduleSettings,
+        m_settingsService.value(QStringLiteral("general/restoreLastPage")).toBool());
 }
 
 void MainWindow::restoreWorkspaceSelection()
@@ -1267,41 +1110,7 @@ int MainWindow::assistantNavigationRoute() const noexcept
 
 void MainWindow::selectQuickModule(int routeId)
 {
-    if (!m_modulePagesByRouteId.contains(routeId)) return;
-    const auto route = static_cast<ModuleRoute>(routeId);
-    const ModuleRoute overviewRoute = ModuleRoute::Overview;
-    // Selection writes a route ID. Shutdown still persists CurrentPageStack's
-    // insertion index below; retain this existing restoration contract.
-    QSettings().setValue(QStringLiteral("window/lastPage"), routeId);
-    if (route == ModuleRoute::Settings) {
-        openQuickSettings();
-        return;
-    }
-    m_quickModule = routeId;
-    if (route == ModuleRoute::Notes && m_notesPage)
-        m_notesPage->refreshLinkedTaskLinks(m_notesPage->currentNoteId());
-    emit shellChanged();
-    if (route == overviewRoute) {
-        m_moduleWindow->hide();
-        return;
-    }
-    m_pageHost->setCurrentWidget(m_modulePagesByRouteId.value(routeId));
-    if (route == ModuleRoute::Assistant) m_assistantPage->activate();
-    m_moduleWindow->setWindowTitle(tr("DevHub — %1").arg(moduleTitle(route)));
-    m_moduleWindow->show();
-    // Clamp the complete decorated window to the current monitor's work area.
-    if (auto* targetScreen = screen()) {
-        const QRect available = targetScreen->availableGeometry();
-        const QSize decoration = m_moduleWindow->frameGeometry().size() - m_moduleWindow->size();
-        const QSize limit = available.size() - decoration;
-        m_moduleWindow->resize(m_moduleWindow->size().boundedTo(limit));
-        const QSize frame = m_moduleWindow->frameGeometry().size();
-        const QPoint position(qBound(available.left(), m_moduleWindow->frameGeometry().left(), qMax(available.left(), available.right() - frame.width() + 1)),
-                              qBound(available.top(), m_moduleWindow->frameGeometry().top(), qMax(available.top(), available.bottom() - frame.height() + 1)));
-        m_moduleWindow->move(position);
-    }
-    m_moduleWindow->raise();
-    m_moduleWindow->activateWindow();
+    if (m_moduleNavigation) (void)m_moduleNavigation->select(routeId);
 }
 
 void MainWindow::activateQuickWorkspace(const QString& id) { activateWorkspace(id); }
@@ -1693,8 +1502,10 @@ void MainWindow::closeEvent(QCloseEvent* event)
     if (!isMaximized() && !isMinimized()) {
         QSettings().setValue(QStringLiteral("window/normalGeometry"), normalGeometry());
     }
-    // Persist the widget stack position here; selectQuickModule writes a route ID.
-    QSettings().setValue(QStringLiteral("window/lastPage"), m_pageHost->currentIndex());
+    if (m_moduleNavigation) {
+        QSettings moduleSettings;
+        m_moduleNavigation->persist(moduleSettings);
+    }
     // All feature transition guards accepted the close. Keep owners alive while
     // the asynchronous Assistant participant drains its child process.
     m_shutdownRequested = true;

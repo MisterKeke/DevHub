@@ -75,6 +75,9 @@ namespace devhub::presentation::notifications { class ToastManager; }
 
 namespace devhub::presentation::shell {
 
+class ModuleNavigationController;
+class WorkspaceOverviewController;
+
 class MainWindow final : public QMainWindow
 {
     Q_OBJECT
@@ -254,6 +257,7 @@ private:
     devhub::presentation::logs::LogsPage* m_logsPage = nullptr;
     devhub::presentation::buildtest::BuildTestPage* m_buildTestPage = nullptr;
     application::overview::OverviewStateComposer* m_overviewComposer = nullptr;
+    WorkspaceOverviewController* m_workspaceOverview = nullptr;
     application::commands::CommandRegistry* m_commandRegistry = nullptr;
     devhub::presentation::overview::OverviewPage* m_overviewPage = nullptr;
     devhub::presentation::overview::planner::PlannerController* m_plannerController = nullptr;
@@ -265,11 +269,9 @@ private:
     application::commands::CachedSearchProvider* m_notesSearchProvider = nullptr;
     application::commands::CachedSearchProvider* m_databaseSearchProvider = nullptr;
     application::commands::CachedSearchProvider* m_settingsSearchProvider = nullptr;
-    qint64 m_observedLogBytes = 0;
-    QStringList m_recentLogLines;
     QPointer<QWidget> m_focusBeforeLock;
     QDialog* m_moduleWindow = nullptr;
-    QHash<int, QWidget*> m_modulePagesByRouteId;
+    ModuleNavigationController* m_moduleNavigation = nullptr;
     int m_quickModule = moduleRouteId(ModuleRoute::Overview);
     QSet<QString> m_archivingWorkspaceIds;
     QString m_workspaceActionMessage;

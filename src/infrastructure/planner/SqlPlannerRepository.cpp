@@ -201,6 +201,115 @@ QVariant optionalMinutes(const std::optional<qint64> &minutes)
     return minutes ? QVariant(*minutes) : QVariant();
 }
 
+struct TaskIdQuery final
+{
+    QString sql;
+    QVariantList bindings;
+};
+
+TaskIdQuery buildTaskIdQuery(const QString& workspaceId, const QString& accountId,
+                             const PlannerTaskFilter& filter)
+{
+    TaskIdQuery query{
+        QStringLiteral("SELECT t.id FROM planner_tasks t JOIN workspaces w ON "
+                       "w.id=t.workspace_id WHERE t.workspace_id=? AND w.account_id=?"),
+        {workspaceId, accountId}
+    };
+
+    if (!filter.searchText.isEmpty()) {
+        query.sql += QStringLiteral(
+            " AND (t.title LIKE ? ESCAPE '!' OR t.description LIKE ? ESCAPE '!' OR t.git_branch LIKE ? ESCAPE '!' "
+            "OR EXISTS(SELECT 1 FROM planner_task_tags sl JOIN planner_tags sg ON sg.id=sl.tag_id "
+            "WHERE sl.workspace_id=t.workspace_id AND sl.task_id=t.id AND sg.name LIKE ? ESCAPE '!'))");
+        QString escaped = filter.searchText;
+        escaped.replace(QLatin1Char('!'), QStringLiteral("!!"));
+        escaped.replace(QLatin1Char('%'), QStringLiteral("!%"));
+        escaped.replace(QLatin1Char('_'), QStringLiteral("!_"));
+        const QString term = QStringLiteral("%") + escaped + QStringLiteral("%");
+        query.bindings.append(term);
+        query.bindings.append(term);
+        query.bindings.append(term);
+        query.bindings.append(term);
+    }
+    if (filter.status) {
+        query.sql += QStringLiteral(" AND t.status=?");
+        query.bindings.append(domain::planner::plannerStatusName(*filter.status));
+    }
+    if (filter.completed) {
+        query.sql += QStringLiteral(" AND t.is_completed=?");
+        query.bindings.append(*filter.completed ? 1 : 0);
+    }
+    if (filter.priority) {
+        query.sql += QStringLiteral(" AND t.priority=?");
+        query.bindings.append(*filter.priority);
+    }
+    if (!filter.milestoneId.isEmpty()) {
+        query.sql += QStringLiteral(" AND t.milestone_id=?");
+        query.bindings.append(filter.milestoneId);
+    }
+    if (!filter.gitBranch.isEmpty()) {
+        query.sql += QStringLiteral(" AND t.git_branch=?");
+        query.bindings.append(filter.gitBranch);
+    }
+    if (!filter.tag.isEmpty()) {
+        query.sql += QStringLiteral(
+            " AND EXISTS(SELECT 1 FROM planner_task_tags l JOIN planner_tags g ON g.id=l.tag_id "
+            "WHERE l.workspace_id=t.workspace_id AND l.task_id=t.id AND g.name_normalized LIKE ? ESCAPE '!')");
+        QString escaped = filter.tag.trimmed().toCaseFolded();
+        escaped.replace(QLatin1Char('!'), QStringLiteral("!!"));
+        escaped.replace(QLatin1Char('%'), QStringLiteral("!%"));
+        escaped.replace(QLatin1Char('_'), QStringLiteral("!_"));
+        query.bindings.append(QStringLiteral("%") + escaped + QStringLiteral("%"));
+    }
+    if (!filter.sourceType.isEmpty()) {
+        query.sql += QStringLiteral(" AND t.source_type=?");
+        query.bindings.append(filter.sourceType);
+    }
+
+    const QString blockedExpression = QStringLiteral(
+        "(t.blocked_reason<>'' OR EXISTS(SELECT 1 FROM planner_task_dependencies d "
+        "JOIN planner_tasks p ON p.workspace_id=d.workspace_id AND p.id=d.depends_on_task_id "
+        "WHERE d.workspace_id=t.workspace_id AND d.task_id=t.id AND p.is_completed=0))");
+    if (filter.blocked) {
+        query.sql += *filter.blocked ? QStringLiteral(" AND %1").arg(blockedExpression)
+                                     : QStringLiteral(" AND NOT %1").arg(blockedExpression);
+    }
+    if (filter.overdue) {
+        query.sql += *filter.overdue
+            ? QStringLiteral(" AND t.is_completed=0 AND t.due_date IS NOT NULL AND t.due_date<?")
+            : QStringLiteral(" AND (t.is_completed=1 OR t.due_date IS NULL OR t.due_date>=?)");
+        query.bindings.append(QDate::currentDate().toString(Qt::ISODate));
+    }
+
+    QString order;
+    switch (filter.sort) {
+    case domain::planner::PlannerSortField::BoardPosition:
+        order = QStringLiteral("t.status,t.board_position,t.created_at_utc,t.id");
+        break;
+    case domain::planner::PlannerSortField::CreatedAt:
+        order = QStringLiteral("t.created_at_utc,t.id");
+        break;
+    case domain::planner::PlannerSortField::UpdatedAt:
+        order = QStringLiteral("t.updated_at_utc,t.id");
+        break;
+    case domain::planner::PlannerSortField::DueDate:
+        order = QStringLiteral("t.due_date,t.id");
+        break;
+    case domain::planner::PlannerSortField::Priority:
+        order = QStringLiteral("CASE t.priority WHEN 'high' THEN 0 WHEN 'medium' THEN 1 ELSE 2 "
+                               "END,t.created_at_utc,t.id");
+        break;
+    case domain::planner::PlannerSortField::Title:
+        order = QStringLiteral("t.title COLLATE NOCASE,t.id");
+        break;
+    }
+    query.sql += QStringLiteral(" ORDER BY %1 %2 LIMIT ? OFFSET ?")
+                     .arg(order, filter.descending ? QStringLiteral("DESC") : QStringLiteral("ASC"));
+    query.bindings.append(filter.limit);
+    query.bindings.append(filter.offset);
+    return query;
+}
+
 template <typename T, typename Write>
 Result<T> inTransaction(QSqlDatabase database, Write write)
 {
@@ -265,29 +374,6 @@ Result<PlannerTask> SqlPlannerRepository::saveTask(PlannerTask task,
             task.boardPosition = previous.boardPosition;
             const auto written = writeTaskFields(task, *expectedRevision);
             if (!written) return Result<PlannerTask>::failure(written.error());
-
-            if (previous.tags != task.tags) {
-                const auto tags = writeTags(workspaceId, taskId, task.tags);
-                if (!tags) return Result<PlannerTask>::failure(tags.error());
-            }
-            QHash<QString, PlannerSubtask> oldSubtasks;
-            for (const auto& subtask : previous.subtasks) oldSubtasks.insert(subtask.id, subtask);
-            for (const auto& subtask : task.subtasks) {
-                const auto old = oldSubtasks.take(subtask.id);
-                if (old.id.isEmpty()) {
-                    const auto added = insertSubtask(workspaceId, taskId, subtask);
-                    if (!added) return Result<PlannerTask>::failure(added.error());
-                } else if (old.title != subtask.title || old.completed != subtask.completed
-                           || old.position != subtask.position) {
-                    const auto updated = writeSubtask(workspaceId, taskId, subtask);
-                    if (!updated) return Result<PlannerTask>::failure(updated.error());
-                }
-            }
-            for (const auto& subtask : previous.subtasks) {
-                if (!oldSubtasks.contains(subtask.id)) continue;
-                const auto removed = deleteSubtask(workspaceId, taskId, subtask.id);
-                if (!removed) return Result<PlannerTask>::failure(removed.error());
-            }
         } else {
             // Keep the existing creation and status activity for tasks that start outside Todo.
             const auto initial = domain::planner::PlannerRules::withStatus(task, PlannerStatus::Todo);
@@ -299,20 +385,56 @@ Result<PlannerTask> SqlPlannerRepository::saveTask(PlannerTask task,
             }
         }
 
-        const auto valid = validateDependencies(workspaceId, taskId, task.dependencyIds);
-        if (!valid) return Result<PlannerTask>::failure(valid.error());
-        for (const auto& id : previous.dependencyIds) {
-            if (task.dependencyIds.contains(id)) continue;
-            const auto removed = deleteDependency(workspaceId, taskId, id);
-            if (!removed) return Result<PlannerTask>::failure(removed.error());
-        }
-        for (const auto& id : task.dependencyIds) {
-            if (previous.dependencyIds.contains(id)) continue;
-            const auto added = insertDependency(workspaceId, taskId, id);
-            if (!added) return Result<PlannerTask>::failure(added.error());
-        }
+        const auto relations = writeTaskRelations(task, previous, !expectedRevision.has_value());
+        if (!relations) return Result<PlannerTask>::failure(relations.error());
         return getTask(workspaceId, taskId);
     });
+}
+
+Result<void> SqlPlannerRepository::writeTaskRelations(
+    const PlannerTask& task, const PlannerTask& previous, bool associatedRowsAlreadyInserted)
+{
+    const QString& workspaceId = task.workspaceId;
+    const QString& taskId = task.id;
+    if (!associatedRowsAlreadyInserted) {
+        if (previous.tags != task.tags) {
+            const auto tags = writeTags(workspaceId, taskId, task.tags);
+            if (!tags) return tags;
+        }
+
+        QHash<QString, PlannerSubtask> oldSubtasks;
+        for (const auto& subtask : previous.subtasks) oldSubtasks.insert(subtask.id, subtask);
+        for (const auto& subtask : task.subtasks) {
+            const auto old = oldSubtasks.take(subtask.id);
+            if (old.id.isEmpty()) {
+                const auto added = insertSubtask(workspaceId, taskId, subtask);
+                if (!added) return added;
+            } else if (old.title != subtask.title || old.completed != subtask.completed
+                       || old.position != subtask.position) {
+                const auto updated = writeSubtask(workspaceId, taskId, subtask);
+                if (!updated) return updated;
+            }
+        }
+        for (const auto& subtask : previous.subtasks) {
+            if (!oldSubtasks.contains(subtask.id)) continue;
+            const auto removed = deleteSubtask(workspaceId, taskId, subtask.id);
+            if (!removed) return removed;
+        }
+    }
+
+    const auto valid = validateDependencies(workspaceId, taskId, task.dependencyIds);
+    if (!valid) return valid;
+    for (const auto& id : previous.dependencyIds) {
+        if (task.dependencyIds.contains(id)) continue;
+        const auto removed = deleteDependency(workspaceId, taskId, id);
+        if (!removed) return removed;
+    }
+    for (const auto& id : task.dependencyIds) {
+        if (previous.dependencyIds.contains(id)) continue;
+        const auto added = insertDependency(workspaceId, taskId, id);
+        if (!added) return added;
+    }
+    return Result<void>::success();
 }
 
 Result<PlannerTask> SqlPlannerRepository::createImportedTask(PlannerTask task,
@@ -601,110 +723,24 @@ Result<QVector<PlannerTask>> SqlPlannerRepository::listTasks(const QString &work
 {
     if (!onOwnerThread())
         return threadFailure<QVector<PlannerTask>>(QStringLiteral("list Planner tasks"));
-    QString sql = QStringLiteral("SELECT t.id FROM planner_tasks t JOIN workspaces w ON "
-                                 "w.id=t.workspace_id WHERE t.workspace_id=? AND w.account_id=?");
-    if (!filter.searchText.isEmpty())
-        sql += QStringLiteral(
-            " AND (t.title LIKE ? ESCAPE '!' OR t.description LIKE ? ESCAPE '!' OR t.git_branch LIKE ? ESCAPE '!' "
-            "OR EXISTS(SELECT 1 FROM planner_task_tags sl JOIN planner_tags sg ON sg.id=sl.tag_id "
-            "WHERE sl.workspace_id=t.workspace_id AND sl.task_id=t.id AND sg.name LIKE ? ESCAPE '!'))");
-    if (filter.status)
-        sql += QStringLiteral(" AND t.status=?");
-    if (filter.completed)
-        sql += QStringLiteral(" AND t.is_completed=?");
-    if (filter.priority)
-        sql += QStringLiteral(" AND t.priority=?");
-    if (!filter.milestoneId.isEmpty())
-        sql += QStringLiteral(" AND t.milestone_id=?");
-    if (!filter.gitBranch.isEmpty())
-        sql += QStringLiteral(" AND t.git_branch=?");
-    if (!filter.tag.isEmpty())
-        sql += QStringLiteral(
-            " AND EXISTS(SELECT 1 FROM planner_task_tags l JOIN planner_tags g ON g.id=l.tag_id "
-            "WHERE l.workspace_id=t.workspace_id AND l.task_id=t.id AND g.name_normalized LIKE ? ESCAPE '!')");
-    if (!filter.sourceType.isEmpty())
-        sql += QStringLiteral(" AND t.source_type=?");
-    const QString blockedExpression = QStringLiteral(
-        "(t.blocked_reason<>'' OR EXISTS(SELECT 1 FROM planner_task_dependencies d "
-        "JOIN planner_tasks p ON p.workspace_id=d.workspace_id AND p.id=d.depends_on_task_id "
-        "WHERE d.workspace_id=t.workspace_id AND d.task_id=t.id AND p.is_completed=0))");
-    if (filter.blocked)
-        sql += *filter.blocked ? QStringLiteral(" AND %1").arg(blockedExpression)
-                               : QStringLiteral(" AND NOT %1").arg(blockedExpression);
-    if (filter.overdue)
-        sql += *filter.overdue ? QStringLiteral(" AND t.is_completed=0 AND t.due_date IS NOT NULL AND t.due_date<?")
-                               : QStringLiteral(" AND (t.is_completed=1 OR t.due_date IS NULL OR t.due_date>=?)");
-    QString order;
-    switch (filter.sort)
-    {
-    case domain::planner::PlannerSortField::BoardPosition:
-        order = QStringLiteral("t.status,t.board_position,t.created_at_utc,t.id");
-        break;
-    case domain::planner::PlannerSortField::CreatedAt:
-        order = QStringLiteral("t.created_at_utc,t.id");
-        break;
-    case domain::planner::PlannerSortField::UpdatedAt:
-        order = QStringLiteral("t.updated_at_utc,t.id");
-        break;
-    case domain::planner::PlannerSortField::DueDate:
-        order = QStringLiteral("t.due_date,t.id");
-        break;
-    case domain::planner::PlannerSortField::Priority:
-        order = QStringLiteral("CASE t.priority WHEN 'high' THEN 0 WHEN 'medium' THEN 1 ELSE 2 "
-                               "END,t.created_at_utc,t.id");
-        break;
-    case domain::planner::PlannerSortField::Title:
-        order = QStringLiteral("t.title COLLATE NOCASE,t.id");
-        break;
-    }
-    sql += QStringLiteral(" ORDER BY %1 %2 LIMIT ? OFFSET ?")
-               .arg(order, filter.descending ? QStringLiteral("DESC") : QStringLiteral("ASC"));
+
+    const TaskIdQuery idQuery = buildTaskIdQuery(workspaceId, m_accountId.toString(), filter);
     QSqlQuery query(m_database.database());
-    query.prepare(sql);
-    query.addBindValue(workspaceId);
-    query.addBindValue(m_accountId.toString());
-    if (!filter.searchText.isEmpty())
-    {
-        QString escaped = filter.searchText;
-        escaped.replace(QLatin1Char('!'), QStringLiteral("!!"));
-        escaped.replace(QLatin1Char('%'), QStringLiteral("!%"));
-        escaped.replace(QLatin1Char('_'), QStringLiteral("!_"));
-        const QString term = QStringLiteral("%") + escaped + QStringLiteral("%");
-        query.addBindValue(term);
-        query.addBindValue(term);
-        query.addBindValue(term);
-        query.addBindValue(term);
-    }
-    if (filter.status)
-        query.addBindValue(domain::planner::plannerStatusName(*filter.status));
-    if (filter.completed)
-        query.addBindValue(*filter.completed ? 1 : 0);
-    if (filter.priority)
-        query.addBindValue(*filter.priority);
-    if (!filter.milestoneId.isEmpty())
-        query.addBindValue(filter.milestoneId);
-    if (!filter.gitBranch.isEmpty())
-        query.addBindValue(filter.gitBranch);
-    if (!filter.tag.isEmpty()) {
-        QString escaped = filter.tag.trimmed().toCaseFolded();
-        escaped.replace(QLatin1Char('!'), QStringLiteral("!!"));
-        escaped.replace(QLatin1Char('%'), QStringLiteral("!%"));
-        escaped.replace(QLatin1Char('_'), QStringLiteral("!_"));
-        query.addBindValue(QStringLiteral("%") + escaped + QStringLiteral("%"));
-    }
-    if (!filter.sourceType.isEmpty())
-        query.addBindValue(filter.sourceType);
-    if (filter.overdue)
-        query.addBindValue(QDate::currentDate().toString(Qt::ISODate));
-    query.addBindValue(filter.limit);
-    query.addBindValue(filter.offset);
+    query.prepare(idQuery.sql);
+    for (const QVariant& binding : idQuery.bindings)
+        query.addBindValue(binding);
     if (!query.exec())
         return sqlFailure<QVector<PlannerTask>>(query, QStringLiteral("list Planner tasks"));
-    QStringList ids;
-    while (query.next())
-        ids.append(query.value(0).toString());
-    query.finish();
 
+    QStringList ids;
+    while (query.next()) ids.append(query.value(0).toString());
+    query.finish();
+    return loadTasksByIds(workspaceId, ids);
+}
+
+Result<QVector<PlannerTask>> SqlPlannerRepository::loadTasksByIds(
+    const QString& workspaceId, const QStringList& ids)
+{
     QHash<QString, PlannerTask> tasksById;
     tasksById.reserve(ids.size());
     const auto placeholdersFor = [](qsizetype count) {
@@ -725,24 +761,22 @@ Result<QVector<PlannerTask>> SqlPlannerRepository::listTasks(const QString &work
 
     // Keep each IN list well below SQLite's historical 999-parameter limit.
     constexpr qsizetype BatchSize = 300;
-    for (qsizetype start = 0; start < ids.size(); start += BatchSize)
-    {
+    for (qsizetype start = 0; start < ids.size(); start += BatchSize) {
         const QStringList batchIds = ids.mid(start, BatchSize);
         const QString inClause = placeholdersFor(batchIds.size());
+
         QSqlQuery rows(m_database.database());
         rows.prepare(QStringLiteral(
             "SELECT %1 FROM planner_tasks t JOIN workspaces w ON w.id=t.workspace_id "
             "LEFT JOIN planner_import_records i ON i.task_id=t.id "
             "WHERE t.workspace_id=? AND t.id IN (%2) AND w.account_id=?")
-                        .arg(taskProjection(), inClause));
+                    .arg(taskProjection(), inClause));
         rows.addBindValue(workspaceId);
-        for (const auto& taskId : batchIds)
-            rows.addBindValue(taskId);
+        for (const auto& taskId : batchIds) rows.addBindValue(taskId);
         rows.addBindValue(m_accountId.toString());
         if (!rows.exec())
             return sqlFailure<QVector<PlannerTask>>(rows, QStringLiteral("list Planner tasks"));
-        while (rows.next())
-        {
+        while (rows.next()) {
             PlannerTask task = decodeTaskProjection(rows);
             tasksById.insert(task.id, std::move(task));
         }
@@ -754,8 +788,7 @@ Result<QVector<PlannerTask>> SqlPlannerRepository::listTasks(const QString &work
             "WHERE l.workspace_id=? AND l.task_id IN (%1) ORDER BY l.task_id,t.name COLLATE NOCASE"), batchIds);
         if (!tags.exec())
             return sqlFailure<QVector<PlannerTask>>(tags, QStringLiteral("list Planner task tags"));
-        while (tags.next())
-            tasksById[tags.value(0).toString()].tags.append(tags.value(1).toString());
+        while (tags.next()) tasksById[tags.value(0).toString()].tags.append(tags.value(1).toString());
         tags.finish();
 
         QSqlQuery subtasks(m_database.database());
@@ -787,13 +820,11 @@ Result<QVector<PlannerTask>> SqlPlannerRepository::listTasks(const QString &work
             "AND d.task_id IN (%1) ORDER BY d.task_id,p.title COLLATE NOCASE,p.id"), batchIds);
         if (!prerequisites.exec())
             return sqlFailure<QVector<PlannerTask>>(prerequisites, QStringLiteral("list Planner prerequisites"));
-        while (prerequisites.next())
-        {
+        while (prerequisites.next()) {
             auto& task = tasksById[prerequisites.value(0).toString()];
             const auto title = prerequisites.value(1).toString();
             task.prerequisiteTitles.append(title);
-            if (!prerequisites.value(2).toBool())
-            {
+            if (!prerequisites.value(2).toBool()) {
                 task.blockedByDependency = true;
                 task.incompletePrerequisiteTitles.append(title);
             }
@@ -807,23 +838,21 @@ Result<QVector<PlannerTask>> SqlPlannerRepository::listTasks(const QString &work
             "AND d.depends_on_task_id IN (%1) ORDER BY d.depends_on_task_id,t.title COLLATE NOCASE,t.id"), batchIds);
         if (!dependents.exec())
             return sqlFailure<QVector<PlannerTask>>(dependents, QStringLiteral("list Planner dependents"));
-        while (dependents.next())
-        {
+        while (dependents.next()) {
             auto& task = tasksById[dependents.value(0).toString()];
             task.dependentTaskIds.append(dependents.value(1).toString());
             task.dependentTaskTitles.append(dependents.value(2).toString());
         }
+        dependents.finish();
     }
+
     if (tasksById.size() != ids.size())
         return missing<QVector<PlannerTask>>(QStringLiteral("list Planner tasks"));
-
     QVector<PlannerTask> tasks;
     tasks.reserve(ids.size());
-    for (const auto& id : ids)
-        tasks.append(tasksById.take(id));
+    for (const auto& id : ids) tasks.append(tasksById.take(id));
     return Result<QVector<PlannerTask>>::success(std::move(tasks));
 }
-
 Result<PlannerTask> SqlPlannerRepository::updateTask(PlannerTask task, qint64 expectedRevision)
 {
     if (!onOwnerThread())

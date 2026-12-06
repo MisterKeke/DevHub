@@ -1,10 +1,11 @@
 #include "PlannerController.h"
 
+#include "PlannerGitActivityCoordinator.h"
+#include "PlannerTaskEditorPayload.h"
 #include "../../../application/git/GitExecutableLocator.h"
 #include "../../../application/git/GitService.h"
 #include "../../../application/settings/SettingsService.h"
 #include "../../../application/workspaces/WorkspaceContext.h"
-#include "PlannerGitActivityScanner.h"
 #include "../../../domain/planner/PlannerRules.h"
 
 #include <QDate>
@@ -28,30 +29,7 @@ const std::array<PlannerStatus, 5> Statuses{PlannerStatus::Backlog, PlannerStatu
     PlannerStatus::InProgress, PlannerStatus::InReview, PlannerStatus::Done};
 QString statusName(PlannerStatus status) { return domain::planner::plannerStatusName(status); }
 QDate parseDate(const QVariant& value)
-{
-    if (!value.isValid() || value.isNull() || value.toString().trimmed().isEmpty()) return {};
-    return QDate::fromString(value.toString(), Qt::ISODate);
-}
-QStringList tagsFrom(const QVariant& value)
-{
-    QStringList tags;
-    if (value.metaType().id() == QMetaType::QStringList) tags = value.toStringList();
-    else if (value.metaType().id() == QMetaType::QVariantList) {
-        for (const auto& item : value.toList()) tags.append(item.toString());
-    } else tags = value.toString().split(QLatin1Char(','), Qt::SkipEmptyParts);
-    for (auto& tag : tags) tag = tag.trimmed();
-    tags.removeAll(QString{});
-    return tags;
-}
-QStringList stringsFrom(const QVariant& value)
-{
-    if (value.metaType().id() == QMetaType::QStringList) return value.toStringList();
-    QStringList result;
-    if (value.metaType().id() == QMetaType::QVariantList) {
-        for (const auto& item : value.toList()) result.append(item.toString());
-    }
-    return result;
-}
+{ return PlannerTaskEditorPayload::parseDate(value); }
 QString errorText(const auto& result)
 { return result.error().userMessage.isEmpty() ? QObject::tr("The Planner change could not be saved.") : result.error().userMessage; }
 
@@ -85,6 +63,20 @@ PlannerController::PlannerController(application::planner::PlannerService& servi
         m_board[i]->setSourceModel(&m_tasks);
         m_board[i]->setStatusFilter(statusName(Statuses[i]));
     }
+    m_gitActivityCoordinator = new PlannerGitActivityCoordinator(
+        m_service, m_scheduler, m_activityService,
+        [this]() -> std::optional<PlannerGitActivityWorkspace> {
+            if (!hasWorkspace()) return std::nullopt;
+            const auto& active = m_workspaceContext.activeWorkspace();
+            if (!active) return std::nullopt;
+            return PlannerGitActivityWorkspace{active->id().toString(), active->path().canonicalPath()};
+        }, this);
+    connect(m_gitActivityCoordinator, &PlannerGitActivityCoordinator::changed,
+            this, &PlannerController::changed);
+    connect(m_gitActivityCoordinator, &PlannerGitActivityCoordinator::failureRaised,
+            this, &PlannerController::setFailure);
+    connect(m_gitActivityCoordinator, &PlannerGitActivityCoordinator::activityChanged,
+            this, &PlannerController::activityChanged);
     connect(&m_workspaceContext, &application::workspaces::WorkspaceContext::workspaceChanged,
             this, &PlannerController::workspaceChanged);
     m_filterReloadTimer.setSingleShot(true);
@@ -98,15 +90,19 @@ PlannerController::PlannerController(application::planner::PlannerService& servi
     }
 }
 
+QString PlannerController::gitActivityStatus() const
+{ return m_gitActivityCoordinator ? m_gitActivityCoordinator->status() : QString{}; }
+
+QVariantList PlannerController::gitCommitSuggestions() const
+{ return m_gitActivityCoordinator ? m_gitActivityCoordinator->suggestions() : QVariantList{}; }
+
 std::optional<PlannerStatus> PlannerController::parseStatus(const QString& value)
 { return domain::planner::plannerStatusFromName(value); }
 
 void PlannerController::workspaceChanged(const QString& id, const QString& absolutePath)
 {
     m_branchTask.cancel();
-    m_gitActivityTask.cancel();
-    ++m_gitActivityGeneration;
-    m_gitCommitSuggestions.clear(); m_gitActivityStatus.clear(); m_gitActivityTaskId.clear();
+    m_gitActivityCoordinator->clear(false);
     m_localBranches.clear();
     m_branchOptions.clear();
     m_branchStatus.clear();
@@ -265,8 +261,7 @@ void PlannerController::setSessionAllowed(bool allowed)
     ++m_loadGeneration;
     if (!allowed) {
         m_branchTask.cancel();
-        m_gitActivityTask.cancel(); ++m_gitActivityGeneration;
-        m_gitCommitSuggestions.clear(); m_gitActivityStatus.clear(); m_gitActivityTaskId.clear();
+        m_gitActivityCoordinator->clear(false);
         ++m_branchGeneration;
         m_localBranches.clear(); m_branchOptions.clear(); m_branchStatus.clear(); m_branchLoading = false;
         m_tasks.clear(); m_workspaceId.clear(); m_workspaceName.clear(); m_milestones.clear();
@@ -506,106 +501,13 @@ QVariantList PlannerController::gitCommitAssociations(const QString& taskId) con
 
 void PlannerController::refreshGitActivity(const QString& taskId, bool browseLocalCommits)
 {
-    if (!hasWorkspace() || !m_scheduler || !m_activityService) {
-        setFailure(tr("Git activity refresh is unavailable. Select a workspace and sign in first.")); return;
-    }
-    const auto taskResult = m_service.getTask(m_workspaceId, taskId);
-    if (!taskResult || taskResult.value().workspaceId != m_workspaceId) {
-        setFailure(taskResult ? tr("This task is no longer available in the active workspace.") : errorText(taskResult)); return;
-    }
-    const auto knownLinks = m_activityService->listGitCommits(m_workspaceId, taskId);
-    if (!knownLinks) { setFailure(errorText(knownLinks)); return; }
-    m_gitActivityTask.cancel();
-    const quint64 generation = ++m_gitActivityGeneration;
-    const QString workspace = m_workspaceId, path = m_workspacePath, branch = taskResult.value().gitBranch;
-    m_gitActivityTaskId = taskId; m_gitCommitSuggestions.clear();
-    m_gitActivityStatus = tr("Scanning up to 100 commits and checking saved links…"); emit changed();
-    application::tasks::TaskRequest request;
-    request.moduleKey = QStringLiteral("planner-git-activity");
-    const QUuid workspaceUuid(workspace); if (!workspaceUuid.isNull()) request.workspaceId = workspaceUuid;
-    request.generation = generation;
-    const auto known = knownLinks.value();
-    m_gitActivityTask = m_scheduler->submit<BranchActivityScan>(request,
-        [path, branch, browseLocalCommits, known](const application::tasks::TaskContext& context) {
-            return PlannerGitActivityScanner::scan(path, branch, browseLocalCommits, known,
-                                                   context.cancellationToken);
-        }, [this, generation, workspace, taskId](shared::common::TaskOutcome<BranchActivityScan> outcome) {
-            if (generation != m_gitActivityGeneration || workspace != m_workspaceId || taskId != m_gitActivityTaskId) return;
-            if (std::holds_alternative<shared::common::OperationCancelled>(outcome)) {
-                m_gitActivityStatus = tr("Git activity scan cancelled."); emit changed(); return;
-            }
-            auto result = std::get<shared::common::Result<BranchActivityScan>>(std::move(outcome));
-            if (!result) { m_gitActivityStatus = errorText(result); emit changed(); return; }
-            const BranchActivityScan scan = std::move(result).value();
-            const auto known = m_activityService->listGitCommits(workspace, taskId);
-            if (!known) { m_gitActivityStatus = errorText(known); emit changed(); return; }
-            QHash<QString, QString> previousAvailability;
-            for (const auto& row : known.value()) previousAvailability.insert(row.commitSha, row.availability);
-            int availabilityChanges = 0;
-            for (auto it = scan.reachability.cbegin(); it != scan.reachability.cend(); ++it) {
-                const QString availability = it.value() ? QStringLiteral("reachable") : QStringLiteral("unavailable");
-                if (previousAvailability.value(it.key()) != availability) ++availabilityChanges;
-                const auto saved = m_activityService->setGitCommitAvailability(workspace, taskId, it.key(),
-                    availability);
-                if (!saved) { m_gitActivityStatus = errorText(saved); emit activityChanged(taskId); emit changed(); return; }
-                ++availabilityChanges;
-            }
-            if (scan.branchMissing) {
-                m_gitCommitSuggestions.clear();
-                m_gitActivityStatus = tr("The linked branch is missing. Checked availability for %1 saved commit(s); %2 state change(s) recorded.")
-                    .arg(scan.reachability.size()).arg(availabilityChanges);
-                emit activityChanged(taskId); emit changed(); return;
-            }
-            QSet<QString> linked;
-            for (const auto& row : known.value()) linked.insert(row.commitSha);
-            int referenced = 0;
-            for (const auto& commit : scan.commits) {
-                if (linked.contains(commit.objectId.toLower())) continue;
-                if (application::planner::PlannerActivityService::messageReferencesTask(
-                        commit.message.isEmpty() ? commit.subject : commit.message, taskId)) {
-                    const auto saved = m_activityService->linkGitCommit(workspace, taskId, commit,
-                        QStringLiteral("message"), scan.branch);
-                    if (saved) { linked.insert(commit.objectId.toLower()); ++referenced; }
-                    else m_gitActivityStatus = errorText(saved);
-                }
-            }
-            for (const auto& commit : scan.commits) {
-                if (linked.contains(commit.objectId.toLower())) continue;
-                const QString source = scan.branch.isEmpty() ? QStringLiteral("manual") : QStringLiteral("branch");
-                m_gitCommitSuggestions.append(QVariantMap{{QStringLiteral("sha"),commit.objectId},
-                    {QStringLiteral("shortSha"),commit.abbreviatedObjectId}, {QStringLiteral("subject"),commit.subject},
-                    {QStringLiteral("author"),commit.author}, {QStringLiteral("authoredAt"),commit.authoredAt.toLocalTime().toString(QStringLiteral("yyyy-MM-dd HH:mm:ss"))},
-                    {QStringLiteral("committedAt"),commit.committedAt.toLocalTime().toString(QStringLiteral("yyyy-MM-dd HH:mm:ss"))},
-                    {QStringLiteral("branch"),scan.branch}, {QStringLiteral("source"),source}});
-            }
-            const QString baseText = scan.comparisonBase.isEmpty()
-                ? tr("no comparison base; recent commits reachable from the branch")
-                : tr("commits unique to %1 relative to %2").arg(scan.branch, scan.comparisonBase);
-            const QString branchText = scan.browsingLocalHistory ? tr("recent local history")
-                : scan.branch.isEmpty() ? tr("recent local history") : baseText;
-            m_gitActivityStatus = tr("Reviewed %1 commit(s) from %2; %3 DEVHUB reference(s) linked; checked %4 saved link(s). Suggestions require review.")
-                .arg(scan.commits.size()).arg(branchText).arg(referenced).arg(scan.reachability.size());
-            emit activityChanged(taskId);
-            emit changed();
-        });
+    if (m_gitActivityCoordinator) m_gitActivityCoordinator->refresh(taskId, browseLocalCommits);
 }
 
 bool PlannerController::linkSuggestedGitCommit(const QString& taskId, const QString& sha)
 {
-    if (!hasWorkspace() || !m_activityService || taskId != m_gitActivityTaskId) return false;
-    const auto found = std::find_if(m_gitCommitSuggestions.cbegin(), m_gitCommitSuggestions.cend(),
-        [&sha](const QVariant& row) { return row.toMap().value(QStringLiteral("sha")).toString() == sha; });
-    if (found == m_gitCommitSuggestions.cend()) return false;
-    const QVariantMap row = found->toMap();
-    application::git::GitCommit commit; commit.objectId = sha; commit.abbreviatedObjectId = row.value(QStringLiteral("shortSha")).toString();
-    commit.subject = row.value(QStringLiteral("subject")).toString(); commit.author = row.value(QStringLiteral("author")).toString();
-    commit.authoredAt = QDateTime::fromString(row.value(QStringLiteral("authoredAt")).toString(), QStringLiteral("yyyy-MM-dd HH:mm:ss"));
-    commit.committedAt = QDateTime::fromString(row.value(QStringLiteral("committedAt")).toString(), QStringLiteral("yyyy-MM-dd HH:mm:ss"));
-    const auto saved = m_activityService->linkGitCommit(m_workspaceId, taskId, commit,
-        row.value(QStringLiteral("source")).toString(), row.value(QStringLiteral("branch")).toString());
-    if (!saved) { setFailure(errorText(saved)); return false; }
-    m_gitCommitSuggestions.removeAt(static_cast<qsizetype>(std::distance(m_gitCommitSuggestions.cbegin(), found)));
-    m_gitActivityStatus = tr("Commit linked to this task."); emit activityChanged(taskId); emit changed(); return true;
+    return m_gitActivityCoordinator
+        && m_gitActivityCoordinator->linkSuggestedCommit(taskId, sha);
 }
 
 bool PlannerController::linkSuggestedGitCommits(const QString& taskId, const QVariantList& shas)
@@ -619,11 +521,7 @@ bool PlannerController::linkSuggestedGitCommits(const QString& taskId, const QVa
 
 bool PlannerController::unlinkGitCommit(const QString& taskId, const QString& sha)
 {
-    if (!hasWorkspace() || !m_activityService || !taskById(taskId) || taskById(taskId)->workspaceId != m_workspaceId)
-        return false;
-    const auto removed = m_activityService->unlinkGitCommit(m_workspaceId, taskId, sha);
-    if (!removed) { setFailure(errorText(removed)); return false; }
-    m_gitActivityStatus = tr("Git association removed; its history entry was retained."); emit activityChanged(taskId); emit changed(); return true;
+    return m_gitActivityCoordinator && m_gitActivityCoordinator->unlinkCommit(taskId, sha);
 }
 
 void PlannerController::openGitCommit(const QString& taskId, const QString& sha)
@@ -1067,95 +965,11 @@ bool PlannerController::saveTask(const QVariantMap& values)
     const QString id = values.value(QStringLiteral("taskId")).toString();
     const PlannerTask* existing = id.isEmpty() ? nullptr : taskById(id);
     if (!id.isEmpty() && !existing) { setFailure(tr("This task is no longer available. Reload the workspace and try again.")); return false; }
-    PlannerTask draft = existing ? *existing : PlannerTask{};
-    draft.title = values.value(QStringLiteral("title")).toString().trimmed();
-    draft.description = values.value(QStringLiteral("description")).toString();
-    draft.priority = values.value(QStringLiteral("priority"), QStringLiteral("medium")).toString();
-    draft.difficulty = values.value(QStringLiteral("difficulty")).toString();
-    draft.dueDate = parseDate(values.value(QStringLiteral("dueDate")));
-    draft.startDate = parseDate(values.value(QStringLiteral("startDate")));
-    if ((!values.value(QStringLiteral("dueDate")).toString().trimmed().isEmpty() && !draft.dueDate.isValid())
-        || (!values.value(QStringLiteral("startDate")).toString().trimmed().isEmpty() && !draft.startDate.isValid())) {
-        setFailure(tr("Enter start and due dates as valid YYYY-MM-DD calendar dates.")); return false;
-    }
-    const QVariant estimated = values.value(QStringLiteral("estimatedMinutes"));
-    if (!estimated.isValid() || estimated.isNull() || estimated.toString().trimmed().isEmpty()) draft.estimatedMinutes.reset();
-    else { bool ok = false; const qint64 n = estimated.toLongLong(&ok); if (!ok || n < 0) { setFailure(tr("Estimated duration must be a non-negative number of minutes.")); return false; } draft.estimatedMinutes = n; }
-    if (values.contains(QStringLiteral("actualTrackedMinutes"))) {
-        bool trackedOk = false;
-        const qint64 tracked = values.value(QStringLiteral("actualTrackedMinutes")).toLongLong(&trackedOk);
-        if (!trackedOk || tracked < 0) { setFailure(tr("Tracked time must be a non-negative number of minutes.")); return false; }
-        draft.actualTrackedMinutes = tracked;
-    }
-    draft.milestoneId = values.value(QStringLiteral("milestoneId")).toString();
-    const QString linkedServiceId = values.value(QStringLiteral("linkedServiceId")).toString().trimmed();
-    const bool serviceConfigured = std::any_of(m_serviceOptions.cbegin(), m_serviceOptions.cend(), [&linkedServiceId](const QVariant& value) {
-        return value.toMap().value(QStringLiteral("id")).toString() == linkedServiceId;
-    });
-    if (!linkedServiceId.isEmpty() && !serviceConfigured
-        && (!existing || existing->linkedServiceId != linkedServiceId)) {
-        setFailure(tr("Choose a service configured in the active workspace.")); return false;
-    }
-    draft.linkedServiceId = linkedServiceId;
-    const QString linkedBuildProfileId = values.contains(QStringLiteral("linkedBuildProfileId"))
-        ? values.value(QStringLiteral("linkedBuildProfileId")).toString().trimmed()
-        : existing ? existing->linkedBuildProfileId : QString{};
-    const bool profileConfigured = std::any_of(m_buildProfileOptions.cbegin(), m_buildProfileOptions.cend(), [&linkedBuildProfileId](const QVariant& value) {
-        return value.toMap().value(QStringLiteral("id")).toString() == linkedBuildProfileId;
-    });
-    const bool buildProfileType = std::any_of(m_buildProfileOptions.cbegin(), m_buildProfileOptions.cend(), [&linkedBuildProfileId](const QVariant& value) {
-        const auto row = value.toMap(); return row.value(QStringLiteral("id")).toString() == linkedBuildProfileId
-            && !row.value(QStringLiteral("testAction")).toBool();
-    });
-    if (!linkedBuildProfileId.isEmpty() && (!profileConfigured || !buildProfileType)
-        && (!existing || existing->linkedBuildProfileId != linkedBuildProfileId)) {
-        setFailure(tr("Choose a build profile configured in the active workspace.")); return false;
-    }
-    draft.linkedBuildProfileId = linkedBuildProfileId;
-    const QString linkedTestProfileId = values.contains(QStringLiteral("linkedTestProfileId"))
-        ? values.value(QStringLiteral("linkedTestProfileId")).toString().trimmed()
-        : existing ? existing->linkedTestProfileId : QString{};
-    const bool testProfileConfigured = std::any_of(m_buildProfileOptions.cbegin(), m_buildProfileOptions.cend(), [&linkedTestProfileId](const QVariant& value) {
-        const auto row = value.toMap(); return row.value(QStringLiteral("id")).toString() == linkedTestProfileId
-            && row.value(QStringLiteral("testAction")).toBool();
-    });
-    if (!linkedTestProfileId.isEmpty() && !testProfileConfigured
-        && (!existing || existing->linkedTestProfileId != linkedTestProfileId)) {
-        setFailure(tr("Choose a test profile configured in the active workspace.")); return false;
-    }
-    draft.linkedTestProfileId = linkedTestProfileId;
-    const QString requestedBranch = values.value(QStringLiteral("gitBranch")).toString().trimmed();
-    if (!requestedBranch.isEmpty() && requestedBranch != draft.gitBranch && !branchExists(requestedBranch)) {
-        setFailure(tr("Choose an existing local branch in this workspace."));
-        return false;
-    }
-    draft.gitBranch = requestedBranch;
-    draft.githubIssueUrl = values.value(QStringLiteral("githubIssueUrl")).toString().trimmed();
-    draft.githubPullRequestUrl = values.value(QStringLiteral("githubPullRequestUrl")).toString().trimmed();
-    draft.notes = values.value(QStringLiteral("notes")).toString();
-    draft.blockedReason = values.value(QStringLiteral("blockedReason")).toString();
-    const auto requestedStatus = parseStatus(values.value(QStringLiteral("status"), statusName(draft.status)).toString());
-    if (!requestedStatus) { setFailure(tr("Choose a valid Kanban status.")); return false; }
-    draft.status = *requestedStatus;
-    draft = domain::planner::PlannerRules::withCompletion(std::move(draft), values.value(QStringLiteral("completed")).toBool());
-    if (!draft.completed && draft.status == PlannerStatus::Done) draft = domain::planner::PlannerRules::withCompletion(std::move(draft), false);
-    draft.tags = tagsFrom(values.value(QStringLiteral("tags")));
-    draft.subtasks.clear();
-    for (const auto& value : values.value(QStringLiteral("subtasks")).toList()) {
-        const auto row = value.toMap();
-        const QString title = row.value(QStringLiteral("title")).toString().trimmed();
-        if (title.isEmpty()) continue;
-        domain::planner::PlannerSubtask subtask;
-        subtask.id = row.value(QStringLiteral("id")).toString();
-        subtask.title = title;
-        subtask.completed = row.value(QStringLiteral("completed")).toBool();
-        draft.subtasks.append(std::move(subtask));
-    }
-    draft.dependencyIds = stringsFrom(values.value(QStringLiteral("dependencyIds")));
-    const auto expectedRevision = existing
-        ? std::optional<qint64>{values.value(QStringLiteral("revision"), existing->revision).toLongLong()}
-        : std::nullopt;
-    const auto saved = m_service.saveTask(m_workspaceId, std::move(draft), expectedRevision);
+    QString conversionError;
+    auto payload = PlannerTaskEditorPayload::convert(values, existing, m_serviceOptions,
+        m_buildProfileOptions, [this](const QString& branch) { return branchExists(branch); }, conversionError);
+    if (!payload) { setFailure(conversionError); return false; }
+    const auto saved = m_service.saveTask(m_workspaceId, std::move(payload->task), payload->expectedRevision);
     if (!saved) { setFailure(errorText(saved)); return false; }
     reloadAfterMutation();
     emit activityChanged(saved.value().id);

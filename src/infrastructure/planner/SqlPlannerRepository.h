@@ -108,6 +108,12 @@ class SqlPlannerRepository final : public application::planner::IPlannerReposito
     insertDependency(const QString& workspaceId, const QString& taskId, const QString& dependsOnTaskId);
     [[nodiscard]] shared::common::Result<void>
     deleteDependency(const QString& workspaceId, const QString& taskId, const QString& dependsOnTaskId);
+    [[nodiscard]] shared::common::Result<QVector<domain::planner::PlannerTask>>
+    loadTasksByIds(const QString& workspaceId, const QStringList& ids);
+    [[nodiscard]] shared::common::Result<void>
+    writeTaskRelations(const domain::planner::PlannerTask& task,
+                       const domain::planner::PlannerTask& previous,
+                       bool associatedRowsAlreadyInserted);
     database::InternalDatabaseManager &m_database;
     domain::account::AccountId m_accountId;
 };

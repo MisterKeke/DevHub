@@ -309,6 +309,10 @@ add_executable(devhub WIN32
     src/presentation/assistant/AssistantPage.cpp
     src/presentation/assistant/AssistantPageTranscript.cpp
     src/presentation/shell/MainWindow.cpp
+    src/presentation/shell/ModuleNavigationController.cpp
+    src/presentation/shell/ModuleNavigationController.h
+    src/presentation/shell/WorkspaceOverviewController.cpp
+    src/presentation/shell/WorkspaceOverviewController.h
     src/presentation/shell/MainWindowPlannerConnections.cpp
     src/presentation/shell/MainWindowPlannerServices.cpp
     src/presentation/shell/MainWindowWorkspaceActions.cpp
@@ -317,6 +321,10 @@ add_executable(devhub WIN32
     src/presentation/overview/planner/PlannerTaskModel.cpp
     src/presentation/overview/planner/PlannerGitActivityScanner.h
     src/presentation/overview/planner/PlannerGitActivityScanner.cpp
+    src/presentation/overview/planner/PlannerGitActivityCoordinator.h
+    src/presentation/overview/planner/PlannerGitActivityCoordinator.cpp
+    src/presentation/overview/planner/PlannerTaskEditorPayload.h
+    src/presentation/overview/planner/PlannerTaskEditorPayload.cpp
     src/presentation/overview/planner/PlannerController.cpp
     src/presentation/overview/planner/PlannerImportController.h
     src/presentation/overview/planner/PlannerImportStreamer.h
@@ -337,7 +345,9 @@ add_executable(devhub WIN32
     src/presentation/git/GitPagePush.cpp
     src/presentation/git/GitHubPullRequestsPanel.cpp
     src/presentation/git/GitHubPullRequestsPanelDetails.cpp
+    src/presentation/git/GitHubRepositoryHistoryWidget.cpp
     src/presentation/git/GitHubPullRequestsPanel.h
+    src/presentation/git/GitHubRepositoryHistoryWidget.h
     src/presentation/services/ServicePage.cpp
     src/presentation/ports/PortPage.cpp
     src/presentation/ports/PortTableModel.cpp

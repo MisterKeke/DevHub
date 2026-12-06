@@ -209,11 +209,56 @@ void GitHubTests::dashboardLoadsPullRequestSectionsOnDemand()
     reply(files43, 3)->finishResponse();
     QVERIFY(tabs->widget(1)->findChild<QLabel*>()->text().contains(QStringLiteral("No changed-file details")));
 
+    const QString staleHistory = R"({"workflow_runs":[
+        {"id":10,"name":"Workspace-bound run","head_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+         "status":"completed","conclusion":"failure",
+         "html_url":"https://github.com/octocat/Hello-World/actions/runs/10"}
+    ]})";
+    network.responses.insert(history, {staleHistory.toUtf8(), 200, true});
+    panel.setWorkspace(QUuid::createUuid());
+    panel.setRepositories({{QStringLiteral("origin"), QStringLiteral("octocat"), QStringLiteral("Hello-World")}});
+    QTRY_COMPARE(table->rowCount(), 2);
+    const qsizetype staleHistoryIndex = network.pending.value(history).size();
+    tabs->setCurrentIndex(4);
+    auto staleHistoryReply = reply(history, staleHistoryIndex);
+    QVERIFY(staleHistoryReply);
+    panel.setWorkspace(QUuid::createUuid());
+    QVERIFY(staleHistoryReply->aborted);
+    staleHistoryReply->finishResponse();
+    QCOMPARE(historyTable->rowCount(), 0);
+
+    network.responses[history].deferred = false;
+    const QString jobs10 = root + QStringLiteral("/actions/runs/10/jobs");
+    const QString logs100 = root + QStringLiteral("/actions/jobs/100/logs");
+    network.responses.insert(jobs10, {R"({"jobs":[
+        {"id":100,"name":"Build","conclusion":"failure","steps":[]}
+    ]})"});
+    network.responses.insert(logs100, {{}, 302, true, "https://fixture.blob.core.windows.net/job-100.log"});
+    panel.setRepositories({{QStringLiteral("origin"), QStringLiteral("octocat"), QStringLiteral("Hello-World")}});
+    QTRY_COMPARE(historyTable->rowCount(), 1);
+    historyTable->setCurrentCell(0, 0);
+    auto* historyJobs = panel.findChild<QListWidget*>(QStringLiteral("githubWorkflowJobs"));
+    auto* historyLoadLogs = panel.findChild<QPushButton*>(QStringLiteral("githubWorkflowLoadJobLog"));
+    QTRY_COMPARE(historyJobs->count(), 1);
+    QVERIFY(historyJobs->currentItem());
+    const qsizetype staleLogIndex = network.pending.value(logs100).size();
+    historyLoadLogs->click();
+    auto staleLogReply = reply(logs100, staleLogIndex);
+    QVERIFY(staleLogReply);
+    panel.setWorkspace(QUuid::createUuid());
+    QVERIFY(staleLogReply->aborted);
+    staleLogReply->finishResponse();
+    QCOMPARE(historyTable->rowCount(), 0);
+
+    panel.setRepositories({{QStringLiteral("origin"), QStringLiteral("octocat"), QStringLiteral("Hello-World")}});
+    QTRY_COMPARE(table->rowCount(), 2);
+    const qsizetype sessionPrIndex = network.pending.value(pr42).size();
     table->setCurrentCell(rowFor(42), 0);
-    QVERIFY(reply(pr42, 2));
+    auto sessionPrReply = reply(pr42, sessionPrIndex);
+    QVERIFY(sessionPrReply);
     service.setSessionActive(false);
-    QVERIFY(reply(pr42, 2)->aborted);
-    reply(pr42, 2)->finishResponse();
+    QVERIFY(sessionPrReply->aborted);
+    sessionPrReply->finishResponse();
     QCOMPARE(files->count(), 0);
     QCOMPARE(table->rowCount(), 0);
 }

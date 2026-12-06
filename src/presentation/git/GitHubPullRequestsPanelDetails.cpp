@@ -1,5 +1,7 @@
 #include "GitHubPullRequestsPanel.h"
 
+#include "GitHubRepositoryHistoryWidget.h"
+
 #include "../widgets/SafeMarkdownBrowser.h"
 
 #include <QFrame>
@@ -101,49 +103,12 @@ void GitHubPullRequestsPanel::buildDetailTabs(QWidget* right, QVBoxLayout* detai
     checksLayout->addWidget(m_runJobs, 1);
     checksLayout->addLayout(checkActions);
     checksLayout->addWidget(m_checkDetails, 1);
-    auto* ciHistoryPage = new QWidget(m_detailTabs);
-    auto* ciHistoryLayout = new QVBoxLayout(ciHistoryPage);
-    ciHistoryLayout->setContentsMargins(0, 0, 0, 0);
-    m_ciHistoryMessage = new QLabel(tr("Repository workflow runs may not belong to the selected Pull Request."), ciHistoryPage);
-    m_ciHistoryMessage->setWordWrap(true);
-    m_ciHistoryTable = new QTableWidget(ciHistoryPage);
-    m_ciHistoryTable->setObjectName(QStringLiteral("githubWorkflowHistoryTable"));
-    m_ciHistoryTable->setColumnCount(6);
-    m_ciHistoryTable->setHorizontalHeaderLabels({tr("Workflow"), tr("Status"), tr("Conclusion"),
-        tr("Commit"), tr("Started"), tr("Duration")});
-    m_ciHistoryTable->setSelectionBehavior(QAbstractItemView::SelectRows);
-    m_ciHistoryTable->setSelectionMode(QAbstractItemView::SingleSelection);
-    m_ciHistoryTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
-    m_ciHistoryTable->setSortingEnabled(true);
-    m_ciHistoryTable->horizontalHeader()->setStretchLastSection(true);
-    m_ciHistoryTable->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
-    m_ciHistoryTable->verticalHeader()->hide();
-    m_ciHistoryJobs = new QListWidget(ciHistoryPage);
-    m_ciHistoryJobs->setObjectName(QStringLiteral("githubWorkflowJobs"));
-    m_ciHistoryDetails = new QPlainTextEdit(ciHistoryPage);
-    m_ciHistoryDetails->setReadOnly(true);
-    m_ciHistoryDetails->setPlaceholderText(tr("Select a job to inspect its failed steps, then load its log if needed."));
-    m_ciHistoryMore = new QPushButton(tr("Load more workflow runs"), ciHistoryPage);
-    m_ciHistoryMore->setEnabled(false);
-    auto* historyJobActions = new QHBoxLayout;
-    m_loadHistoryJobLogs = new QPushButton(tr("Load selected job log"), ciHistoryPage);
-    m_loadHistoryJobLogs->setEnabled(false);
-    m_openHistoryJobLink = new QPushButton(tr("Open in GitHub"), ciHistoryPage);
-    m_openHistoryJobLink->setEnabled(false);
-    historyJobActions->addWidget(m_loadHistoryJobLogs);
-    historyJobActions->addWidget(m_openHistoryJobLink);
-    historyJobActions->addStretch();
-    ciHistoryLayout->addWidget(m_ciHistoryMessage);
-    ciHistoryLayout->addWidget(m_ciHistoryTable, 3);
-    ciHistoryLayout->addWidget(m_ciHistoryJobs, 2);
-    ciHistoryLayout->addLayout(historyJobActions);
-    ciHistoryLayout->addWidget(m_ciHistoryDetails, 2);
-    ciHistoryLayout->addWidget(m_ciHistoryMore, 0, Qt::AlignLeft);
+    m_repositoryHistory = new GitHubRepositoryHistoryWidget(m_service, m_detailTabs);
     m_detailTabs->addTab(overviewPage, tr("Overview"));
     m_detailTabs->addTab(filesPage, tr("Files"));
     m_detailTabs->addTab(reviewsPage, tr("Reviews"));
     m_detailTabs->addTab(checksPage, tr("Checks"));
-    m_detailTabs->addTab(ciHistoryPage, tr("CI History"));
+    m_detailTabs->addTab(m_repositoryHistory, tr("CI History"));
     detailLayout->addWidget(m_detailTabs, 1);
 
 }

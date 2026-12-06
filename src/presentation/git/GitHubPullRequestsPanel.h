@@ -24,6 +24,8 @@ namespace devhub::presentation::widgets { class SafeMarkdownBrowser; }
 
 namespace devhub::presentation::git {
 
+class GitHubRepositoryHistoryWidget;
+
 class GitHubPullRequestsPanel final : public QWidget
 {
     Q_OBJECT
@@ -47,7 +49,6 @@ private:
     void loadPage(int page);
     void loadDetails(int number);
     void clearDetails();
-    void clearHistory();
     void buildDetailTabs(QWidget* right, QVBoxLayout* detailLayout);
     void loadCurrentTab();
     void renderOverview(const application::github::GitHubPullRequest& pullRequest);
@@ -97,19 +98,9 @@ private:
     QPlainTextEdit* m_checkDetails = nullptr;
     QPushButton* m_loadJobLogs = nullptr;
     QPushButton* m_openCheckLink = nullptr;
-    QLabel* m_ciHistoryMessage = nullptr;
-    QTableWidget* m_ciHistoryTable = nullptr;
-    QListWidget* m_ciHistoryJobs = nullptr;
-    QPlainTextEdit* m_ciHistoryDetails = nullptr;
-    QPushButton* m_ciHistoryMore = nullptr;
-    QPushButton* m_loadHistoryJobLogs = nullptr;
-    QPushButton* m_openHistoryJobLink = nullptr;
-    int m_ciHistoryPage = 0;
-    bool m_ciHistoryHasMore = false;
-    qint64 m_currentHistoryRunId = 0;
+    GitHubRepositoryHistoryWidget* m_repositoryHistory = nullptr;
     qint64 m_currentCheckRunId = 0;
     qint64 m_checkLogJobId = 0;
-    qint64 m_historyLogJobId = 0;
     int m_currentPage = 0;
     bool m_hasMore = false;
     int m_selectedNumber = 0;

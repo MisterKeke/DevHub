@@ -17,6 +17,8 @@ namespace devhub::application::settings { class SettingsService; }
 
 namespace devhub::presentation::overview::planner {
 
+class PlannerGitActivityCoordinator;
+
 class PlannerController final : public QObject
 {
     Q_OBJECT
@@ -93,8 +95,8 @@ public:
     int blockedFilter() const { return m_blockedFilter; }
     int overdueFilter() const { return m_overdueFilter; }
     QString originFilter() const { return m_originFilter; }
-    QString gitActivityStatus() const { return m_gitActivityStatus; }
-    QVariantList gitCommitSuggestions() const { return m_gitCommitSuggestions; }
+    QString gitActivityStatus() const;
+    QVariantList gitCommitSuggestions() const;
     Q_INVOKABLE QAbstractItemModel* boardModel(const QString& status) const;
     Q_INVOKABLE int statusCount(const QString& status) const;
     Q_INVOKABLE QVariantMap taskDetails(const QString& taskId) const;
@@ -232,23 +234,19 @@ private:
     QString m_originFilter;
     QString m_workspacePath;
     QString m_branchStatus;
-    QString m_gitActivityStatus;
-    QString m_gitActivityTaskId;
     QStringList m_localBranches;
     QVariantList m_branchOptions;
     QVariantList m_serviceOptions;
     QVariantList m_buildProfileOptions;
     application::tasks::TaskHandle m_branchTask;
-    application::tasks::TaskHandle m_gitActivityTask;
     QTimer m_filterReloadTimer;
     quint64 m_branchGeneration = 0;
-    quint64 m_gitActivityGeneration = 0;
     int m_completionFilter = -1;
     int m_blockedFilter = -1;
     int m_overdueFilter = -1;
     quint64 m_loadGeneration = 0;
     QVariantList m_milestones;
-    QVariantList m_gitCommitSuggestions;
+    PlannerGitActivityCoordinator* m_gitActivityCoordinator = nullptr;
     bool m_collapsed = false;
     bool m_loading = false;
     bool m_sessionAllowed = true;

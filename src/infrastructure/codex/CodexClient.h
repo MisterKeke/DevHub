@@ -69,6 +69,10 @@ private:
     void notification(const QJsonObject& object);
     void serverRequest(const QJsonObject& object);
     [[nodiscard]] bool decodeResult(qint64 id, const Pending& pending, const QJsonObject& result);
+    [[nodiscard]] bool decodeInitializationResult(const Pending& pending, const QJsonObject& result);
+    [[nodiscard]] bool decodeAccountResult(const Pending& pending, const QJsonObject& result);
+    [[nodiscard]] bool decodeThreadResult(const Pending& pending, const QJsonObject& result);
+    [[nodiscard]] bool decodeTurnResult(const Pending& pending, const QJsonObject& result);
     [[nodiscard]] bool decodeThread(const QJsonObject& value, application::assistant::CodexThread& thread,
         bool allowUnassignedEnvironments, bool allowScratchEnvironment = false) const;
     [[nodiscard]] bool decodeTurn(const QJsonObject& value, const QString& threadId, application::assistant::CodexTurn& turn,

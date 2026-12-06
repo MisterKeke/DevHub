@@ -1,5 +1,8 @@
 #include "GitHubPullRequestsPanel.h"
 
+#include "GitHubPanelFormatting.h"
+#include "GitHubRepositoryHistoryWidget.h"
+
 #include "../../application/github/GitHubService.h"
 #include "../../application/planner/PlannerService.h"
 #include "../../application/settings/SettingsService.h"
@@ -19,7 +22,6 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
-#include <QLocale>
 #include <QMessageBox>
 #include <QPlainTextEdit>
 #include <QPushButton>
@@ -78,25 +80,6 @@ void setStatusItem(QTableWidgetItem* item, const QString& text)
     item->setFont(font);
 }
 
-bool trustedGitHubWebUrl(const QString& value)
-{
-    const QUrl url(value, QUrl::StrictMode);
-    return url.isValid() && url.scheme() == QStringLiteral("https")
-        && url.host().compare(QStringLiteral("github.com"), Qt::CaseInsensitive) == 0
-        && url.userInfo().isEmpty() && (url.port(-1) == -1 || url.port() == 443);
-}
-
-QString dateText(const QDateTime& value)
-{
-    return value.isValid() ? QLocale().toString(value.toLocalTime(), QLocale::ShortFormat) : QObject::tr("Unknown");
-}
-
-QString elapsedText(const QDateTime& started, const QDateTime& completed)
-{
-    if (!started.isValid()) return QObject::tr("Duration unavailable");
-    const qint64 seconds = qMax<qint64>(0, started.secsTo(completed.isValid() ? completed : QDateTime::currentDateTimeUtc()));
-    return QObject::tr("%1m %2s").arg(seconds / 60).arg(seconds % 60, 2, 10, QLatin1Char('0'));
-}
 }
 
 GitHubPullRequestsPanel::GitHubPullRequestsPanel(application::github::GitHubService& service,
@@ -275,12 +258,6 @@ GitHubPullRequestsPanel::GitHubPullRequestsPanel(application::github::GitHubServ
 
     connect(m_refresh, &QPushButton::clicked, this, &GitHubPullRequestsPanel::refresh);
     connect(m_loadMore, &QPushButton::clicked, this, [this] { if (m_hasMore) loadPage(m_currentPage + 1); });
-    connect(m_ciHistoryMore, &QPushButton::clicked, this, [this] {
-        const auto repository = selectedRepository();
-        if (!m_ciHistoryHasMore || !repository) return;
-        ++m_ciHistoryPage;
-        m_service.loadWorkflowHistory(*repository, m_ciHistoryPage);
-    });
     connect(m_stateFilter, &QComboBox::currentIndexChanged, this, [this] {
         clearDetails();
         if (!m_connected) m_service.cancelDashboardRequests();
@@ -290,9 +267,10 @@ GitHubPullRequestsPanel::GitHubPullRequestsPanel(application::github::GitHubServ
     connect(m_repository, &QComboBox::currentIndexChanged, this, [this] {
         clearDetails();
         const auto selected = selectedRepository();
+        m_repositoryHistory->setRepository(selected);
         if (!selected || !m_connected) {
             m_service.cancelDashboardRequests();
-            clearHistory();
+            m_repositoryHistory->clearHistory();
             m_pullRequests.clear();
             m_table->setRowCount(0);
             updateSummary();
@@ -353,47 +331,6 @@ GitHubPullRequestsPanel::GitHubPullRequestsPanel(application::github::GitHubServ
         if (trustedGitHubWebUrl(url.toString())) QDesktopServices::openUrl(url);
     });
     connect(m_detailTabs, &QTabWidget::currentChanged, this, &GitHubPullRequestsPanel::loadCurrentTab);
-    connect(m_ciHistoryTable, &QTableWidget::currentCellChanged, this,
-        [this](int row, int, int, int) {
-            if (row < 0 || !m_ciHistoryTable->item(row, 0)) return;
-            const qint64 runId = m_ciHistoryTable->item(row, 0)->data(Qt::UserRole).toLongLong();
-            const auto repository = selectedRepository();
-            if (runId > 0 && repository) {
-                m_currentHistoryRunId = runId;
-                m_ciHistoryJobs->clear();
-                m_ciHistoryDetails->setPlainText(tr("Loading jobs for workflow run %1…").arg(runId));
-                m_service.loadWorkflowRunJobs(*repository, runId);
-            }
-        });
-    connect(m_ciHistoryTable, &QTableWidget::cellDoubleClicked, this, [this](int row, int) {
-        if (!m_ciHistoryTable->item(row, 0)) return;
-        const QUrl url(m_ciHistoryTable->item(row, 0)->data(Qt::UserRole + 1).toString(), QUrl::StrictMode);
-        if (trustedGitHubWebUrl(url.toString())) QDesktopServices::openUrl(url);
-    });
-    connect(m_ciHistoryJobs, &QListWidget::currentRowChanged, this, [this](int row) {
-        m_historyLogJobId = 0;
-        m_loadHistoryJobLogs->setEnabled(false);
-        m_openHistoryJobLink->setEnabled(false);
-        if (row < 0) { m_ciHistoryDetails->clear(); return; }
-        const auto* item = m_ciHistoryJobs->item(row);
-        m_ciHistoryDetails->setPlainText(item->data(Qt::UserRole).toString());
-        m_historyLogJobId = item->data(Qt::UserRole + 1).toLongLong();
-        m_loadHistoryJobLogs->setEnabled(m_historyLogJobId > 0);
-        m_openHistoryJobLink->setEnabled(trustedGitHubWebUrl(item->data(Qt::UserRole + 2).toString()));
-    });
-    connect(m_loadHistoryJobLogs, &QPushButton::clicked, this, [this] {
-        const auto repository = selectedRepository();
-        if (!repository || m_historyLogJobId <= 0) return;
-        m_ciHistoryDetails->setPlainText(tr("Downloading a bounded GitHub Actions log…"));
-        m_loadHistoryJobLogs->setEnabled(false);
-        m_service.loadWorkflowJobLogs(*repository, m_historyLogJobId);
-    });
-    connect(m_openHistoryJobLink, &QPushButton::clicked, this, [this] {
-        const auto* item = m_ciHistoryJobs->currentItem();
-        if (!item) return;
-        const QUrl url(item->data(Qt::UserRole + 2).toString(), QUrl::StrictMode);
-        if (trustedGitHubWebUrl(url.toString())) QDesktopServices::openUrl(url);
-    });
     connect(m_openOnGitHub, &QPushButton::clicked, this, [this] {
         if (m_selectedPullRequest && trustedGitHubWebUrl(m_selectedPullRequest->htmlUrl))
             QDesktopServices::openUrl(QUrl(m_selectedPullRequest->htmlUrl));
@@ -430,7 +367,7 @@ GitHubPullRequestsPanel::GitHubPullRequestsPanel(application::github::GitHubServ
             if (state.state == State::Locked || state.state == State::Disconnected
                 || state.state == State::NotConfigured) {
                 clearDetails();
-                clearHistory();
+                m_repositoryHistory->clearHistory();
                 m_pullRequests.clear();
                 m_table->setRowCount(0);
                 updateSummary();
@@ -542,31 +479,6 @@ GitHubPullRequestsPanel::GitHubPullRequestsPanel(application::github::GitHubServ
             showStatus(m_runJobsStatus, !error.isEmpty() ? error
                 : jobs.isEmpty() ? tr("No failed jobs were returned for this workflow run.") : QString{});
         });
-    connect(&m_service, &application::github::GitHubService::workflowRunJobsLoaded, this,
-        [this](qint64 runId, QVector<application::github::GitHubWorkflowJob> jobs, QString error) {
-            if (runId != m_currentHistoryRunId) return;
-            if (!error.isEmpty()) {
-                m_ciHistoryJobs->clear();
-                m_ciHistoryDetails->setPlainText(error);
-                return;
-            }
-            m_ciHistoryJobs->clear();
-            for (const auto& job : jobs) {
-                auto* item = new QListWidgetItem(tr("%1 — %2")
-                    .arg(job.name, application::github::checkRunStatusText(job.status, job.conclusion)), m_ciHistoryJobs);
-                QStringList lines{tr("Job: %1").arg(job.name),
-                    tr("Status: %1").arg(job.status),
-                    tr("Conclusion: %1").arg(job.conclusion.isEmpty() ? tr("unknown") : job.conclusion),
-                    tr("Started: %1").arg(dateText(job.startedAtUtc)),
-                    tr("Completed: %1").arg(dateText(job.completedAtUtc))};
-                for (const auto& step : job.failedSteps) lines << tr("Failed step: %1").arg(step);
-                item->setData(Qt::UserRole, lines.join(QLatin1Char('\n')));
-                item->setData(Qt::UserRole + 1, job.conclusion == QStringLiteral("failure") ? job.id : 0);
-                item->setData(Qt::UserRole + 2, job.htmlUrl);
-            }
-            if (jobs.isEmpty()) m_ciHistoryDetails->setPlainText(tr("No jobs were returned for this workflow run."));
-            else m_ciHistoryJobs->setCurrentRow(0);
-        });
     const auto showLog = [this](QPlainTextEdit* display, QPushButton* button,
                                 const QString& text, bool truncated, const QString& error) {
         display->setPlainText(!error.isEmpty() ? error
@@ -576,40 +488,6 @@ GitHubPullRequestsPanel::GitHubPullRequestsPanel(application::github::GitHubServ
     connect(&m_service, &application::github::GitHubService::pullRequestJobLogsLoaded, this,
         [this, showLog](qint64 jobId, const QString& text, bool truncated, const QString& error) {
             if (jobId == m_checkLogJobId) showLog(m_checkDetails, m_loadJobLogs, text, truncated, error);
-        });
-    connect(&m_service, &application::github::GitHubService::workflowJobLogsLoaded, this,
-        [this, showLog](qint64 jobId, const QString& text, bool truncated, const QString& error) {
-            if (jobId == m_historyLogJobId) showLog(m_ciHistoryDetails, m_loadHistoryJobLogs, text, truncated, error);
-        });
-    connect(&m_service, &application::github::GitHubService::workflowHistoryLoaded, this,
-        [this](QVector<application::github::GitHubWorkflowRun> runs, bool hasMore, int page, QString error) {
-            if (page != m_ciHistoryPage) return;
-            if (!error.isEmpty()) {
-                m_ciHistoryMessage->setText(error);
-                m_ciHistoryMore->setEnabled(false);
-                return;
-            }
-            const bool sorting = m_ciHistoryTable->isSortingEnabled();
-            m_ciHistoryTable->setSortingEnabled(false);
-            for (const auto& run : runs) {
-                const int row = m_ciHistoryTable->rowCount();
-                m_ciHistoryTable->insertRow(row);
-                auto* name = new QTableWidgetItem(run.name);
-                name->setData(Qt::UserRole, run.id);
-                name->setData(Qt::UserRole + 1, run.htmlUrl);
-                m_ciHistoryTable->setItem(row, 0, name);
-                m_ciHistoryTable->setItem(row, 1, new QTableWidgetItem(run.status));
-                m_ciHistoryTable->setItem(row, 2, new QTableWidgetItem(run.conclusion.isEmpty() ? tr("—") : run.conclusion));
-                m_ciHistoryTable->setItem(row, 3, new QTableWidgetItem(run.headSha.left(12)));
-                m_ciHistoryTable->setItem(row, 4, new QTableWidgetItem(dateText(run.startedAtUtc)));
-                m_ciHistoryTable->setItem(row, 5, new QTableWidgetItem(elapsedText(run.startedAtUtc, run.completedAtUtc)));
-            }
-            m_ciHistoryTable->setSortingEnabled(sorting);
-            m_ciHistoryHasMore = hasMore;
-            m_ciHistoryMore->setEnabled(hasMore);
-            m_ciHistoryMore->setVisible(hasMore);
-            m_ciHistoryMessage->setText(tr("Repository history: %1 workflow run(s). A run belongs to a Pull Request only when its commit matches that Pull Request's head commit.")
-                .arg(m_ciHistoryTable->rowCount()));
         });
 }
 
@@ -623,7 +501,8 @@ void GitHubPullRequestsPanel::setWorkspace(std::optional<QUuid> workspaceId)
     m_table->setRowCount(0);
     updateSummary();
     clearDetails();
-    clearHistory();
+    m_repositoryHistory->setRepository(std::nullopt);
+    m_repositoryHistory->clearHistory();
     const QSignalBlocker blocker(m_repository);
     m_repository->clear();
     m_repository->addItem(tr("No GitHub remote"));
@@ -687,11 +566,12 @@ void GitHubPullRequestsPanel::setRepositories(QVector<application::github::GitHu
     if (changed) {
         m_service.cancelDashboardRequests();
         clearDetails();
-        clearHistory();
+        m_repositoryHistory->clearHistory();
         m_pullRequests.clear();
         m_table->setRowCount(0);
         updateSummary();
     }
+    m_repositoryHistory->setRepository(selectedRepository());
     notifyMonitorTarget();
     m_refresh->setEnabled(selected > 0
         && m_service.connection().state == application::github::GitHubConnection::State::Connected);
@@ -725,7 +605,7 @@ void GitHubPullRequestsPanel::refresh()
     const int number = m_selectedNumber;
     m_service.cancelDashboardRequests();
     clearDetails();
-    clearHistory();
+    m_repositoryHistory->clearHistory();
     m_pullRequests.clear();
     m_table->setRowCount(0);
     updateSummary();
@@ -789,32 +669,12 @@ void GitHubPullRequestsPanel::clearDetails()
         showStatus(label, {});
 }
 
-void GitHubPullRequestsPanel::clearHistory()
-{
-    m_ciHistoryPage = 0;
-    m_ciHistoryHasMore = false;
-    m_currentHistoryRunId = 0;
-    m_historyLogJobId = 0;
-    m_ciHistoryTable->setRowCount(0);
-    m_ciHistoryJobs->clear();
-    m_ciHistoryDetails->clear();
-    m_ciHistoryMore->setEnabled(false);
-    m_ciHistoryMore->hide();
-    m_loadHistoryJobLogs->setEnabled(false);
-    m_openHistoryJobLink->setEnabled(false);
-    m_ciHistoryMessage->setText(tr("Repository workflow runs may not belong to the selected Pull Request."));
-}
-
 void GitHubPullRequestsPanel::loadCurrentTab()
 {
     if (!m_connected) return;
     const int tab = m_detailTabs->currentIndex();
     if (tab == CIHistory) {
-        const auto repository = selectedRepository();
-        if (!repository || m_ciHistoryPage != 0) return;
-        m_ciHistoryPage = 1;
-        m_ciHistoryMessage->setText(tr("Loading recent repository workflow runs…"));
-        m_service.loadWorkflowHistory(*repository, m_ciHistoryPage);
+        m_repositoryHistory->loadIfNeeded();
         return;
     }
     if (!m_selectedPullRequest || tab == Overview) return;

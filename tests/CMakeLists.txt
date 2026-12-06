@@ -33,6 +33,21 @@ set_tests_properties(devhub.shutdown PROPERTIES TIMEOUT 30
     ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_PLUGIN_PATH=$<TARGET_FILE_DIR:Qt6::Core>/../plugins"
     ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>")
 
+qt_add_executable(devhub_module_navigation_tests
+    module_navigation_test.cpp
+    ../src/presentation/shell/ModuleNavigationController.cpp
+    ../src/presentation/shell/ModuleNavigationController.h
+    ../src/presentation/shell/ModuleNavigation.h
+    ../src/presentation/widgets/CurrentPageStack.h)
+target_include_directories(devhub_module_navigation_tests PRIVATE ../src)
+target_link_libraries(devhub_module_navigation_tests PRIVATE Qt6::Widgets Qt6::Test project_options project_warnings)
+add_test(NAME devhub.module-navigation COMMAND devhub_module_navigation_tests
+    -o "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/module-navigation-tests.txt,txt"
+    -o "-,txt")
+set_tests_properties(devhub.module-navigation PROPERTIES TIMEOUT 30
+    ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_PLUGIN_PATH=$<TARGET_FILE_DIR:Qt6::Core>/../plugins"
+    ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>")
+
 include(AssistantTests.cmake)
 
 qt_add_executable(devhub_file_browser_ui_tests
@@ -150,6 +165,10 @@ qt_add_executable(devhub_planner_ui_tests
     planner_ui_test_integrations.cpp
 
     ../src/presentation/overview/planner/PlannerGitActivityScanner.cpp
+    ../src/presentation/overview/planner/PlannerGitActivityCoordinator.cpp
+    ../src/presentation/overview/planner/PlannerGitActivityCoordinator.h
+    ../src/presentation/overview/planner/PlannerTaskEditorPayload.cpp
+    ../src/presentation/overview/planner/PlannerTaskEditorPayload.h
     ../src/presentation/overview/planner/PlannerController.cpp
     ../src/presentation/overview/planner/PlannerTaskModel.cpp
     ../src/application/git/GitExecutableLocator.cpp
@@ -271,6 +290,7 @@ qt_add_executable(devhub_github_tests
     github_monitor_test_cases.cpp
     ../src/presentation/git/GitHubPullRequestsPanel.cpp
     ../src/presentation/git/GitHubPullRequestsPanelDetails.cpp
+    ../src/presentation/git/GitHubRepositoryHistoryWidget.cpp
     ../src/presentation/icons/IconLoader.cpp
     ../src/presentation/theme/ThemePalette.cpp
     ../src/presentation/theme/ThemeTokens.cpp
