@@ -7,7 +7,9 @@ from pathlib import Path
 import unittest
 from unittest.mock import patch
 import subprocess
+import sys
 import tempfile
+from xml.etree import ElementTree
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -35,6 +37,18 @@ def nodes(value):
 
 
 class CodexContractTest(unittest.TestCase):
+    def test_packaged_verification_scripts_load_in_isolation(self):
+        manifest = ROOT / "resources" / "codex_verification.qrc"
+        with tempfile.TemporaryDirectory() as temporary:
+            extracted = Path(temporary)
+            for resource in ElementTree.parse(manifest).iter("file"):
+                (extracted / resource.attrib["alias"]).write_bytes((manifest.parent / resource.text).read_bytes())
+            for script in ("verify-codex-capabilities.py", "verify-codex-read-tools.py"):
+                with self.subTest(script=script):
+                    result = subprocess.run([sys.executable, "-I", "-B", str(extracted / script), "--help"],
+                                            cwd=extracted, capture_output=True, text=True, timeout=10)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_hook_cli_never_inherits_desktop_input(self):
         # Desktop QProcess keeps stdin open. Inheriting it makes `codex exec`
         # wait for EOF instead of processing the explicit synthetic prompt.

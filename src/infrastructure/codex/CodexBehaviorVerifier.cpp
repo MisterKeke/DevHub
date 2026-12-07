@@ -23,6 +23,12 @@ static void initializeCodexVerificationResource() {
 namespace devhub::infrastructure::codex {
 namespace {
 constexpr auto evidenceFormat = "devhub-protected-behavior-v1";
+const QDir verificationResources(QStringLiteral(":/codex-verification"));
+const QStringList& verificationFiles()
+{
+    static const auto files = verificationResources.entryList({"*.py"}, QDir::Files, QDir::Name);
+    return files;
+}
 QString evidencePath(const QString& key)
 {
     if (key.isEmpty()) return {};
@@ -66,10 +72,11 @@ QString CodexBehaviorVerifier::evidenceIdentity(const application::assistant::Co
     // without requiring verification for an unrelated UI/debug rebuild.
     static const auto harness = [] {
         QCryptographicHash hash(QCryptographicHash::Sha256);
-        for (const auto* name : {"probe-codex-profile.py", "verify-codex-capabilities.py", "verify-codex-read-tools.py", "codex-inventory-identity.py"}) {
-            QFile file(QStringLiteral(":/codex-verification/") + name);
+        if (verificationFiles().isEmpty()) return QString{};
+        for (const auto& name : verificationFiles()) {
+            QFile file(verificationResources.filePath(name));
             if (!file.open(QIODevice::ReadOnly)) return QString{};
-            hash.addData(QByteArray(name)); hash.addData(file.readAll());
+            hash.addData(name.toUtf8()); hash.addData(file.readAll());
         }
         return QString::fromLatin1(hash.result().toHex());
     }();
@@ -179,9 +186,9 @@ bool CodexBehaviorVerifier::start(const application::assistant::CodexCompatibili
     return false;
 #endif
     m_directory = std::make_unique<QTemporaryDir>(QDir::tempPath() + "/devhub-codex-behavior-XXXXXX");
-    if (!m_directory->isValid()) return false;
-    for (const auto& name : {"probe-codex-profile.py", "verify-codex-capabilities.py", "verify-codex-read-tools.py", "codex-inventory-identity.py"}) {
-        QFile source(QStringLiteral(":/codex-verification/") + name), target(m_directory->filePath(name));
+    if (!m_directory->isValid() || verificationFiles().isEmpty()) return false;
+    for (const auto& name : verificationFiles()) {
+        QFile source(verificationResources.filePath(name)), target(m_directory->filePath(name));
         if (!source.open(QIODevice::ReadOnly) || !target.open(QIODevice::WriteOnly)) return false;
         const auto data = source.readAll(); if (target.write(data) != data.size()) return false;
     }
