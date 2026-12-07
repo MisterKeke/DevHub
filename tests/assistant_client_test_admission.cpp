@@ -324,6 +324,18 @@ void AssistantClientTest::desktopPreferencesDoNotAttachCapabilities_data()
 {
         QTest::addColumn<QJsonObject>("desktop"); QTest::addColumn<bool>("accepted");
         QTest::newRow("known-appearance") << QJsonObject{{"ambient-suggestions-enabled", false}, {"sansFontSize", 13}, {"codeFontSize", 12}, {"conversationDetailMode", "normal"}, {"followUpQueueMode", "queue"}} << true;
+        const QJsonObject chromeTheme{{"accent", "#fa9200"}, {"accentSource", "custom"}, {"contrast", 55},
+            {"ink", "#eeeeee"}, {"opaqueWindows", true}, {"surface", "#222222"},
+            {"fonts", QJsonObject{{"code", "Consolas"}, {"ui", QJsonValue::Null},
+                {"codeFace", QJsonObject{{"family", "Consolas"}, {"fullName", "Consolas"}, {"postscriptName", "Consolas"}}}}},
+            {"semanticColors", QJsonObject{{"diffAdded", "#006600"}, {"diffRemoved", "#660000"}, {"skill", "#000066"}}}};
+        QTest::newRow("custom-themes") << QJsonObject{{"appearanceTheme", "dark"},
+            {"appearanceLightCodeThemeId", "codex"}, {"appearanceDarkCodeThemeId", "codex"},
+            {"appearanceLightChromeTheme", chromeTheme}, {"appearanceDarkChromeTheme", chromeTheme},
+            {"migratedFollowUpQueueToSteer", true}} << true;
+        QTest::newRow("unknown-theme-field") << QJsonObject{{"appearanceDarkChromeTheme",
+            QJsonObject{{"fonts", QJsonObject{{"attached", true}}}}}} << false;
+        QTest::newRow("invalid-migration-flag") << QJsonObject{{"migratedFollowUpQueueToSteer", "true"}} << false;
         QTest::newRow("ambient-enabled") << QJsonObject{{"ambient-suggestions-enabled", true}} << false;
         QTest::newRow("unknown-field") << QJsonObject{{"attached", true}} << false;
         QTest::newRow("bad-font") << QJsonObject{{"sansFontSize", "13"}} << false;
@@ -398,6 +410,9 @@ void AssistantClientTest::mcpInventoryAndConfigReplyOrder()
             auto flags = values.value("features").toObject();
             flags.insert("view_image", true);
             values.insert("features", flags);
+            values.insert("desktop", QJsonObject{{"appearanceTheme", "dark"},
+                {"appearanceDarkCodeThemeId", "codex"}, {"migratedFollowUpQueueToSteer", true},
+                {"appearanceDarkChromeTheme", QJsonObject{{"fonts", QJsonObject{{"code", "Consolas"}}}}}});
         }
         if (variant == "unrelated-failure") values.insert("notify", QJsonArray{"private-command"});
         config.insert("config", values);

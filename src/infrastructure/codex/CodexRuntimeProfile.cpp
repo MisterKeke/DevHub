@@ -52,6 +52,47 @@ std::optional<QStringList> disabledServerNames(const QString& override)
     }
     return names.isEmpty() ? std::nullopt : std::optional<QStringList>{names};
 }
+bool hasOnlyStringProperties(const QJsonValue& value, const QSet<QString>& keys)
+{
+    if (!value.isObject()) return false;
+    const auto object = value.toObject();
+    for (auto it = object.constBegin(); it != object.constEnd(); ++it)
+        if (!keys.contains(it.key()) || !it.value().isString()) return false;
+    return true;
+}
+bool desktopThemeFonts(const QJsonValue& value)
+{
+    if (!value.isObject()) return false;
+    const auto fonts = value.toObject();
+    for (auto it = fonts.constBegin(); it != fonts.constEnd(); ++it) {
+        if (it.key() == "code" || it.key() == "content" || it.key() == "ui") {
+            if (it.value().isString() || it.value().isNull()) continue;
+        } else if (it.key() == "codeFace" || it.key() == "contentFace" || it.key() == "uiFace") {
+            if (hasOnlyStringProperties(it.value(), {"family", "fullName", "postscriptName"})) continue;
+        }
+        return false;
+    }
+    return true;
+}
+bool desktopChromeTheme(const QJsonValue& value)
+{
+    if (!value.isObject()) return false;
+    const auto theme = value.toObject();
+    for (auto it = theme.constBegin(); it != theme.constEnd(); ++it) {
+        if ((it.key() == "accent" || it.key() == "ink" || it.key() == "surface") && it.value().isString()) continue;
+        if (it.key() == "accentSource" && (it.value() == "chatgpt" || it.value() == "custom")) continue;
+        if (it.key() == "contrast" && it.value().isDouble()) {
+            const auto contrast = it.value().toDouble();
+            if (contrast >= 0 && contrast <= 100 && std::floor(contrast) == contrast) continue;
+        }
+        if (it.key() == "opaqueWindows" && it.value().isBool()) continue;
+        if (it.key() == "fonts" && desktopThemeFonts(it.value())) continue;
+        if (it.key() == "semanticColors"
+            && hasOnlyStringProperties(it.value(), {"diffAdded", "diffRemoved", "skill"})) continue;
+        return false;
+    }
+    return true;
+}
 bool desktopPreferencesOnly(const QJsonValue& value)
 {
     if (value.isUndefined() || value.isNull()) return true;
@@ -64,6 +105,13 @@ bool desktopPreferencesOnly(const QJsonValue& value)
             && it.value().toDouble() > 0 && it.value().toDouble() <= 96) continue;
         if ((it.key() == "conversationDetailMode" || it.key() == "followUpQueueMode")
             && it.value().isString() && it.value().toString().size() <= 64) continue;
+        if (it.key() == "migratedFollowUpQueueToSteer" && it.value().isBool()) continue;
+        if (it.key() == "appearanceTheme"
+            && (it.value() == "system" || it.value() == "light" || it.value() == "dark")) continue;
+        if ((it.key() == "appearanceLightCodeThemeId" || it.key() == "appearanceDarkCodeThemeId")
+            && it.value().isString() && it.value().toString().size() <= 64) continue;
+        if ((it.key() == "appearanceLightChromeTheme" || it.key() == "appearanceDarkChromeTheme")
+            && desktopChromeTheme(it.value())) continue;
         return false;
     }
     return true;
